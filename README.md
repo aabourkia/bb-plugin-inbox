@@ -8,13 +8,30 @@ Each thread is in the first group it matches, newest first:
 1. **Needs you**: a question or approval is waiting.
 2. **Failed**: the last turn ended in an error, or a queued message failed to send.
 3. **Unread**: new output, and the thread is not running.
-4. **Working**: running.
+4. **Working**: running, or read with a running thread below it.
 5. **Recent**: everything else; 20 rows at a time.
 
 Click a group header to collapse it. The count stays visible. Recent starts
 collapsed.
 
 Hidden and archived threads are left out.
+
+A read parent with a running child (at any depth) is in **Working** even if it is
+idle, so a coordinator waiting on its children never sinks into collapsed Recent.
+An unread one stays in **Unread** and shows the running count (`◌1`).
+
+## Search
+
+The box under the project filter searches within that filter.
+
+- **Titles** filter as you type. Every match gets its own row in its group, with
+  `in: <parent>` for a child, and collapsed groups open while you search.
+- **In messages** lists up to 20 other threads where the text was said, with a
+  line of the message. It starts after a short pause, from 2 characters.
+  Archived threads are left out. bb returns only its 50 best matches across all
+  projects, so a common word or a project filter can miss some.
+
+Opening a result goes to the thread, not to the message. Esc or ✕ clears.
 
 ## The open thread
 
@@ -44,7 +61,7 @@ out) is a normal row.
 ## Rows
 
 The coloured dot and three letters stand for the project; hover for the full
-name. They are hidden when the list is filtered to one project. Hover a row for
+name. Up to 8 projects get 8 different colours. They are hidden when the list is filtered to one project. Hover a row for
 **Mark read**, **Dismiss** and bb's own thread menu (archive, delete, pin).
 
 The project filter, collapsed groups and expanded parents are remembered per

@@ -7,6 +7,7 @@ rows grouped by what they want from you.
   working, or are done with.
 - Child threads rolled into their parent until they need you or fail.
 - Failures that stay until you dismiss them, on every device.
+- Search by title as you type, and by what was said in a thread.
 - A project filter, mark-read actions, and bb's own thread menu on every row.
 
 Switch back to bb's list at any time under Settings, Appearance, Sidebar. The
