@@ -2,7 +2,7 @@
 import type { PluginSidebarThread } from "@get-bb/plugin-sdk/app";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
-import { cleanup, fireEvent, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, waitFor } from "@testing-library/react";
 import { createElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import plugin from "./server";
@@ -93,6 +93,49 @@ async function startServer() {
   };
 }
 
+interface SearchArgs {
+  query: string;
+  limitPerGroup?: string;
+  signal?: AbortSignal;
+}
+
+/** One result of bb's thread search: a thread that matched in a message. */
+function hit(
+  id: string,
+  text = `${id} says needle`,
+  over: Record<string, unknown> = {},
+  sourceKind = "assistant_message",
+) {
+  const at = text.indexOf("needle");
+  return {
+    thread: {
+      id,
+      projectId: "p1",
+      title: id,
+      titleFallback: null,
+      visibility: "visible",
+      archivedAt: null,
+      deletedAt: null,
+      ...over,
+    },
+    matches: [
+      {
+        sourceKind,
+        text,
+        highlightRanges: at < 0 ? [] : [{ start: at, end: at + 6 }],
+        sourceSeq: 4,
+      },
+    ],
+  };
+}
+
+function found(...results: ReturnType<typeof hit>[]) {
+  return {
+    active: { total: results.length, results },
+    archived: { total: 0, results: [] },
+  };
+}
+
 function render(
   threads: PluginSidebarThread[],
   options: {
@@ -100,6 +143,8 @@ function render(
     onNavigate?: () => void;
     markRead?: (args: { threadId: string }) => unknown;
     server?: Awaited<ReturnType<typeof startServer>>;
+    search?: (args: SearchArgs) => Promise<unknown>;
+    projects?: typeof projects;
   } = {},
 ) {
   return renderSlot(
@@ -112,7 +157,7 @@ function render(
       searchQuery: "",
     },
     {
-      sidebarThreads: { threads, projects },
+      sidebarThreads: { threads, projects: options.projects ?? projects },
       rpc: options.server?.rpc ?? {
         dismissals: () => ({}),
         dismiss: () => null,
@@ -120,6 +165,7 @@ function render(
       sdk: {
         threads: {
           markRead: (options.markRead ?? (async () => ({}))) as never,
+          search: (options.search ?? (async () => found())) as never,
         },
       },
     },
@@ -409,8 +455,8 @@ describe("parents and children", () => {
 
     expect(titles(slot, "Needs you")).toEqual(["asks"]);
     expect(titles(slot, "Failed")).toEqual(["broke"]);
-    expect(titles(slot, "Unread")).toEqual(["boss"]);
-    expect(titles(slot, "Working")).toEqual([]);
+    expect(titles(slot, "Unread")).toEqual([]);
+    expect(titles(slot, "Working")).toEqual(["boss"]);
     expect(row(slot, "asks").textContent).toContain("in: boss");
     expect(row(slot, "broke").textContent).toContain("in: boss");
     expect(slot.queryByRole("region", { name: "Recent" })).toBeNull();
@@ -436,7 +482,7 @@ describe("parents and children", () => {
     const threads = [
       thread("boss", { isUnread: true }),
       child("done", { isUnread: true, latestAttentionAt: 3 }),
-      child("busy", { status: "active", latestAttentionAt: 2 }),
+      child("seen", { latestAttentionAt: 2 }),
       child("asks", { hasPendingInteraction: true }),
       thread("loner", { isUnread: true, latestAttentionAt: 0 }),
     ];
@@ -449,13 +495,13 @@ describe("parents and children", () => {
     ).toBeNull();
 
     fireEvent.click(toggle(first, "boss"));
-    expect(titles(first, "Unread")).toEqual(["boss", "done", "busy", "loner"]);
+    expect(titles(first, "Unread")).toEqual(["boss", "done", "seen", "loner"]);
     expect(row(first, "done").textContent).not.toContain("in:");
     expect(first.inspection.navigateCalls).toEqual([]);
 
     first.lifecycle.unmount();
     const second = render(threads);
-    expect(titles(second, "Unread")).toEqual(["boss", "done", "busy", "loner"]);
+    expect(titles(second, "Unread")).toEqual(["boss", "done", "seen", "loner"]);
     fireEvent.click(toggle(second, "boss"));
     expect(titles(second, "Unread")).toEqual(["boss", "loner"]);
   });
@@ -478,6 +524,298 @@ describe("parents and children", () => {
   });
 });
 
+describe("a parent with running children", () => {
+  const running = (id: string, parentThreadId: string) =>
+    thread(id, { parentThreadId, status: "active" });
+
+  it("is working, though idle and read itself", () => {
+    const slot = render([thread("boss"), running("kid", "boss")]);
+
+    expect(titles(slot, "Working")).toEqual(["boss"]);
+    expect(slot.queryByRole("region", { name: "Recent" })).toBeNull();
+  });
+
+  it("is working however deep the running thread is", () => {
+    const slot = render([
+      thread("boss"),
+      thread("lead", { parentThreadId: "boss" }),
+      running("worker", "lead"),
+    ]);
+
+    expect(titles(slot, "Working")).toEqual(["boss"]);
+    // The idle thread in between is not counted as running.
+    expect(row(slot, "boss").textContent).toContain("◌1");
+  });
+
+  it("is working while the project filter hides the child", () => {
+    const slot = render([
+      thread("boss"),
+      thread("kid", {
+        parentThreadId: "boss",
+        projectId: "p2",
+        status: "active",
+      }),
+    ]);
+
+    fireEvent.change(slot.getByRole("combobox", { name: "Project" }), {
+      target: { value: "p1" },
+    });
+
+    expect(titles(slot, "Working")).toEqual(["boss"]);
+  });
+
+  it("still goes to Needs you or Failed when it asks or fails", () => {
+    const slot = render([
+      thread("asks", { hasPendingInteraction: true }),
+      running("k1", "asks"),
+      thread("broke", { status: "error" }),
+      running("k2", "broke"),
+    ]);
+
+    expect(titles(slot, "Needs you")).toEqual(["asks"]);
+    expect(titles(slot, "Failed")).toEqual(["broke"]);
+  });
+});
+
+describe("search", () => {
+  const box = (slot: Slot) =>
+    slot.getByRole("textbox", { name: "Search threads" }) as HTMLInputElement;
+  const type = (slot: Slot, value: string) =>
+    fireEvent.change(box(slot), { target: { value } });
+  const searches = (slot: Slot) =>
+    slot.inspection.sdkCalls.filter(
+      ({ method }) => method === "threads.search",
+    );
+  const messages = (slot: Slot) =>
+    slot.queryByRole("region", { name: "In messages" });
+  /** The thread ids listed under "In messages". */
+  const matched = (slot: Slot) =>
+    [...(messages(slot)?.querySelectorAll("[data-thread-title]") ?? [])].map(
+      (node) => node.textContent,
+    );
+  /** Resolves once the search for what was typed has answered. */
+  const answered = (slot: Slot) =>
+    waitFor(() => {
+      expect(searches(slot).length).toBeGreaterThan(0);
+      expect(slot.queryByText("Searching messages…")).toBeNull();
+    });
+
+  it("filters titles as you type, across groups, hiding empty ones", () => {
+    const slot = render([
+      thread("ask Login", { hasPendingInteraction: true }),
+      thread("fresh", { isUnread: true }),
+      thread("old login"),
+    ]);
+
+    type(slot, "  LOGIN ");
+
+    expect(titles(slot, "Needs you")).toEqual(["ask Login"]);
+    expect(slot.queryByRole("region", { name: "Unread" })).toBeNull();
+    // Recent is collapsed by default, but a match must not hide there.
+    expect(titles(slot, "Recent")).toEqual(["old login"]);
+    expect(slot.queryByText("Nothing needs you")).toBeNull();
+  });
+
+  it("lists a matching child that was rolled into its parent", () => {
+    const slot = render([
+      thread("boss", { isUnread: true }),
+      thread("needle kid", { parentThreadId: "boss", isUnread: true }),
+    ]);
+
+    type(slot, "needle");
+
+    expect(titles(slot, "Unread")).toEqual(["needle kid"]);
+    expect(row(slot, "needle kid").textContent).toContain("in: boss");
+  });
+
+  it("respects the project filter", async () => {
+    const slot = render(
+      [
+        thread("needle a", { isUnread: true }),
+        thread("needle b", { isUnread: true, projectId: "p2" }),
+      ],
+      {
+        search: async () =>
+          found(hit("deep-a"), hit("deep-b", undefined, { projectId: "p2" })),
+      },
+    );
+
+    fireEvent.change(slot.getByRole("combobox", { name: "Project" }), {
+      target: { value: "p2" },
+    });
+    type(slot, "needle");
+    await answered(slot);
+
+    expect(titles(slot, "Unread")).toEqual(["needle b"]);
+    expect(matched(slot)).toEqual(["deep-b"]);
+  });
+
+  it("searches messages once, after typing pauses", async () => {
+    const slot = render([thread("t1")]);
+
+    type(slot, "ne");
+    // Shorter than the debounce, like the gap between two keystrokes.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    type(slot, "needle");
+    expect(searches(slot)).toHaveLength(0);
+    await answered(slot);
+
+    expect(searches(slot).map(({ args }) => args)).toMatchObject([
+      [{ query: "needle", limitPerGroup: "50" }],
+    ]);
+  });
+
+  it("does not ask bb to search a single character", async () => {
+    const slot = render([thread("t1")]);
+
+    type(slot, "n");
+    await new Promise((resolve) => setTimeout(resolve, 450));
+
+    expect(searches(slot)).toHaveLength(0);
+    expect(messages(slot)).toBeNull();
+  });
+
+  it("shows one line of the matching message", async () => {
+    const slot = render([], {
+      search: async () =>
+        found(hit("deep", `${"filler ".repeat(30)}the\n\nneedle is here`)),
+    });
+
+    type(slot, "needle");
+    await answered(slot);
+
+    const snippet = slot.getByText(/needle is here/);
+    expect(snippet.className).toContain("truncate");
+    // Cut so that the match is in sight in a narrow sidebar.
+    expect(snippet.textContent!.indexOf("needle")).toBeLessThan(30);
+    expect(snippet.textContent).not.toContain("\n");
+  });
+
+  it("leaves out title matches, and threads not matched in a message", async () => {
+    const slot = render([thread("needle title", { isUnread: true })], {
+      search: async () =>
+        found(
+          hit("needle title"),
+          hit("only-title", "needle", {}, "title"),
+          hit("secret", undefined, { visibility: "hidden" }),
+          hit("deep"),
+        ),
+    });
+
+    type(slot, "needle");
+    await answered(slot);
+
+    expect(matched(slot)).toEqual(["deep"]);
+  });
+
+  it("lists at most 20 message matches", async () => {
+    const slot = render([], {
+      search: async () =>
+        found(...Array.from({ length: 30 }, (_, i) => hit(`m${i}`))),
+    });
+
+    type(slot, "needle");
+    await answered(slot);
+
+    expect(matched(slot)).toHaveLength(20);
+  });
+
+  it("ignores an answer to what is no longer typed", async () => {
+    const answers = new Map<string, (value: unknown) => void>();
+    const slot = render([], {
+      search: ({ query }) =>
+        new Promise((resolve) => answers.set(query, resolve)),
+    });
+
+    type(slot, "first");
+    await waitFor(() => expect(answers.has("first")).toBe(true));
+    type(slot, "second");
+    await waitFor(() => expect(answers.has("second")).toBe(true));
+    await act(async () => answers.get("second")!(found(hit("right"))));
+    await act(async () => answers.get("first")!(found(hit("wrong"))));
+
+    expect(matched(slot)).toEqual(["right"]);
+  });
+
+  it("says when message search fails", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const slot = render([thread("needle", { isUnread: true })], {
+      search: async () => {
+        throw new Error("offline");
+      },
+    });
+
+    type(slot, "needle");
+
+    await waitFor(() => slot.getByText("Could not search messages."));
+    expect(titles(slot, "Unread")).toEqual(["needle"]);
+    log.mockRestore();
+  });
+
+  it("says when nothing matches", async () => {
+    const slot = render([thread("t1")]);
+
+    type(slot, "needle");
+    await waitFor(() => slot.getByText("No matches"));
+
+    expect(messages(slot)).toBeNull();
+  });
+
+  it("opens a message match and closes the sidebar", async () => {
+    const onNavigate = vi.fn();
+    const slot = render([], {
+      onNavigate,
+      search: async () => found(hit("deep")),
+    });
+
+    type(slot, "needle");
+    await answered(slot);
+    fireEvent.click(slot.getByRole("button", { name: /deep says needle/ }));
+
+    expect(slot.inspection.navigateCalls).toMatchObject([
+      { method: "toThread", threadId: "deep" },
+    ]);
+    expect(onNavigate).toHaveBeenCalledOnce();
+  });
+
+  it.each(["Escape", "the clear button"])("resets with %s", async (way) => {
+    const slot = render([thread("fresh", { isUnread: true }), thread("old")], {
+      search: async () => found(hit("deep")),
+    });
+    expect(slot.queryByRole("button", { name: "Clear search" })).toBeNull();
+    type(slot, "needle");
+    await answered(slot);
+
+    if (way === "Escape") fireEvent.keyDown(box(slot), { key: "Escape" });
+    else fireEvent.click(slot.getByRole("button", { name: "Clear search" }));
+
+    expect(box(slot).value).toBe("");
+    expect(messages(slot)).toBeNull();
+    expect(titles(slot, "Unread")).toEqual(["fresh"]);
+    // Recent is collapsed again.
+    expect(titles(slot, "Recent")).toEqual([]);
+  });
+});
+
+/** The hue of an "rgb(r, g, b)" colour, or null for a grey. */
+function hueOf(colour: string) {
+  const [r, g, b] = colour.match(/\d+/g)!.map(Number) as [
+    number,
+    number,
+    number,
+  ];
+  const max = Math.max(r, g, b);
+  const range = max - Math.min(r, g, b);
+  if (range < 40) return null;
+  const sector =
+    max === r
+      ? (g - b) / range
+      : max === g
+        ? (b - r) / range + 2
+        : (r - g) / range + 4;
+  return (sector * 60 + 360) % 360;
+}
+
 describe("project tag", () => {
   const dot = (slot: Slot, id: string) =>
     row(slot, id).querySelector<HTMLElement>("[data-project-dot]")!;
@@ -498,6 +836,29 @@ describe("project tag", () => {
     expect(dot(slot, "a").style.backgroundColor).not.toBe(
       dot(slot, "b").style.backgroundColor,
     );
+  });
+
+  it("gives up to 8 projects clearly different colours", () => {
+    // Ids picked at random: hashing alone puts several on the same colour.
+    const many = Array.from({ length: 8 }, (_, i) => ({
+      ...projects[0]!,
+      id: `proj_${(i * 7919).toString(36)}x`,
+      name: `P${i}`,
+    }));
+    const slot = render(
+      many.map(({ id }) => thread(id, { projectId: id, isUnread: true })),
+      { projects: many },
+    );
+
+    const colours = many.map(({ id }) => dot(slot, id).style.backgroundColor);
+    expect(new Set(colours).size).toBe(8);
+    // A fixed palette: no two are neighbouring shades of one hue.
+    const hues = colours.map(hueOf).filter((hue) => hue !== null);
+    for (const [i, a] of hues.entries())
+      for (const b of hues.slice(i + 1))
+        expect(
+          Math.min(Math.abs(a - b), 360 - Math.abs(a - b)),
+        ).toBeGreaterThan(30);
   });
 
   it("hides the tag when one project is selected", () => {

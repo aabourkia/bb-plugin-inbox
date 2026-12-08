@@ -70,12 +70,28 @@ function groupOf(
   thread: PluginSidebarThread,
   now: number,
   dismissals: Dismissals,
+  isWaitingOnChildren = false,
 ): GroupId {
   if (thread.hasPendingInteraction) return "needs";
   const failure = failureOf(thread, now, dismissals);
   if (failure === "open") return "failed";
-  if (isRunning(thread)) return "working";
+  if (isRunning(thread) || isWaitingOnChildren) return "working";
   return thread.isUnread && failure === "none" ? "unread" : "recent";
+}
+
+/** The threads with a running thread somewhere below them. */
+function withRunningChildren(threads: readonly PluginSidebarThread[]) {
+  const byId = new Map(threads.map((thread) => [thread.id, thread]));
+  const waiting = new Set<string>();
+  for (const thread of threads.filter(isRunning)) {
+    let above = byId.get(thread.parentThreadId ?? "");
+    // Stopping at a known one also ends a parent loop.
+    while (above && !waiting.has(above.id)) {
+      waiting.add(above.id);
+      above = byId.get(above.parentThreadId ?? "");
+    }
+  }
+  return waiting;
 }
 
 /** Where a thread was listed when the user opened it. */
@@ -88,8 +104,10 @@ export interface Place {
 
 export interface Entry {
   thread: PluginSidebarThread;
-  /** The thread's state now. */
+  /** The group its state puts it in now, counting what runs below it. */
   group: GroupId;
+  /** The same by its own state alone, which is what parents count. */
+  own: GroupId;
   /** The group and sort times it is listed by: its state, unless held. */
   place: Place;
   /** Set on a child listed on its own, to say where it belongs. */
@@ -99,6 +117,10 @@ export interface Entry {
   /** How many threads below this one, at any depth, are in each group. */
   below: Record<GroupId, number>;
 }
+
+const newestFirst = (a: Entry, b: Entry) =>
+  b.place.latestAttentionAt - a.place.latestAttentionAt ||
+  b.place.updatedAt - a.place.updatedAt;
 
 /**
  * The top-level rows of each group. A child whose parent is listed is rolled
@@ -122,8 +144,13 @@ export function groupThreads(
     working: [],
     recent: [],
   };
+  const visible = threads.filter(
+    (thread) => !thread.isHidden && !thread.isArchived,
+  );
+  // Taken before the project filter: a child in another project still counts.
+  const waiting = withRunningChildren(visible);
   const toEntry = (thread: PluginSidebarThread): Entry => {
-    const group = groupOf(thread, now, dismissals);
+    const group = groupOf(thread, now, dismissals, waiting.has(thread.id));
     // Dismissing is asking for the thread to move, so it ends the hold.
     const hold = isDismissed(thread, dismissals)
       ? undefined
@@ -131,6 +158,7 @@ export function groupThreads(
     return {
       thread,
       group,
+      own: groupOf(thread, now, dismissals),
       place: hold ?? {
         group,
         ownRow: group === "needs" || group === "failed",
@@ -143,19 +171,10 @@ export function groupThreads(
     };
   };
   const entries = new Map(
-    threads
-      .filter(
-        (thread) =>
-          !thread.isHidden &&
-          !thread.isArchived &&
-          (projectId === null || thread.projectId === projectId),
-      )
+    visible
+      .filter((thread) => projectId === null || thread.projectId === projectId)
       .map(toEntry)
-      .sort(
-        (a, b) =>
-          b.place.latestAttentionAt - a.place.latestAttentionAt ||
-          b.place.updatedAt - a.place.updatedAt,
-      )
+      .sort(newestFirst)
       .map((entry) => [entry.thread.id, entry]),
   );
   for (const entry of entries.values()) {
@@ -170,7 +189,7 @@ export function groupThreads(
     const seen = new Set([entry.thread.id]);
     let above = parent;
     while (above && !seen.has(above.thread.id)) {
-      above.below[entry.group] += 1;
+      above.below[entry.own] += 1;
       seen.add(above.thread.id);
       above = entries.get(above.thread.parentThreadId ?? "");
     }
@@ -189,4 +208,28 @@ export function pathTo(
     if (below) return [entry, ...below];
   }
   return null;
+}
+
+/**
+ * Every matching thread as a row of its own, so none stays rolled up out of
+ * sight. A child names its parent.
+ */
+export function searchGroups(groups: Record<GroupId, Entry[]>, query: string) {
+  const needle = query.toLowerCase();
+  const found: Record<GroupId, Entry[]> = {
+    needs: [],
+    failed: [],
+    unread: [],
+    working: [],
+    recent: [],
+  };
+  const visit = (entry: Entry, parent: PluginSidebarThread | null) => {
+    if (entry.thread.displayTitle.toLowerCase().includes(needle))
+      found[entry.place.group].push({ ...entry, parent, children: [] });
+    for (const child of entry.children) visit(child, entry.thread);
+  };
+  for (const entries of Object.values(groups))
+    for (const entry of entries) visit(entry, entry.parent);
+  for (const entries of Object.values(found)) entries.sort(newestFirst);
+  return found;
 }

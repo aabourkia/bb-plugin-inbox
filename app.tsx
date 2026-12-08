@@ -16,8 +16,10 @@ import type {
 } from "@get-bb/plugin-sdk/app";
 import { useEffect, useRef, useState } from "react";
 import type { MouseEvent, ReactNode } from "react";
-import { GROUPS, groupThreads, pathTo } from "./groups";
+import { GROUPS, groupThreads, pathTo, searchGroups } from "./groups";
 import type { Dismissals, Entry, GroupId, Place } from "./groups";
+import { useMessageSearch } from "./search";
+import type { MessageMatch } from "./search";
 import type { rpcContract } from "./server";
 
 const PROJECT_KEY = "bb-plugin-inbox:project";
@@ -195,13 +197,41 @@ function Glyph({ group }: { group: GroupId }) {
   );
 }
 
-/** A stable colour per project, so rows can be told apart at a glance. */
-function projectColor(projectId: string) {
+/** Far enough apart to tell apart as 6px dots. No two of one hue. */
+const PALETTE = [
+  "#e5484d", // red
+  "#e2b007", // yellow
+  "#2f9e44", // green
+  "#12b5cb", // cyan
+  "#3b5bdb", // blue
+  "#8347c9", // purple
+  "#d6409f", // magenta
+  "#8b8d98", // grey
+];
+
+function paletteSlot(projectId: string) {
   let hash = 0;
   for (const char of projectId)
     hash = (Math.imul(hash, 31) + char.charCodeAt(0)) >>> 0;
-  // The golden angle keeps ids that differ by one character far apart.
-  return `hsl(${Math.round((hash * 137.508) % 360)} 60% 55%)`;
+  return hash % PALETTE.length;
+}
+
+/**
+ * A colour per project: the one its id hashes to, or the next free one. Up to
+ * as many projects as there are colours, no two share one.
+ */
+function projectColors(projectIds: Iterable<string>) {
+  const colors = new Map<string, string>();
+  const taken = new Set<number>();
+  // In id order, so the same projects always get the same colours.
+  for (const id of [...new Set(projectIds)].sort()) {
+    let slot = paletteSlot(id);
+    for (let tries = 1; tries < PALETTE.length && taken.has(slot); tries++)
+      slot = (slot + 1) % PALETTE.length;
+    taken.add(slot);
+    colors.set(id, PALETTE[slot]!);
+  }
+  return colors;
 }
 
 function projectTag(name: string) {
@@ -232,15 +262,42 @@ function Count({
 /** What every row in the list shares. */
 interface ListView {
   projectNames: ReadonlyMap<string, string>;
+  colors: ReadonlyMap<string, string>;
+  isSearching: boolean;
   showProject: boolean;
   now: number;
   activeThreadId: string | null;
   isCompact: boolean;
   isExpanded: (threadId: string) => boolean;
   onToggle: (threadId: string) => void;
-  onOpen: (thread: PluginSidebarThread) => void;
+  onOpen: (threadId: string) => void;
   onMarkRead: (thread: PluginSidebarThread) => void;
   onDismiss: (thread: PluginSidebarThread) => void;
+}
+
+function ProjectTag({
+  projectId,
+  view,
+}: {
+  projectId: string;
+  view: ListView;
+}) {
+  const name = view.projectNames.get(projectId);
+  if (!view.showProject || !name) return null;
+  return (
+    <span className="flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground">
+      <span
+        aria-hidden
+        data-project-dot
+        className="size-1.5 rounded-full"
+        style={{
+          backgroundColor:
+            view.colors.get(projectId) ?? PALETTE[paletteSlot(projectId)],
+        }}
+      />
+      {projectTag(name)}
+    </span>
+  );
 }
 
 function Row({ entry, view }: { entry: Entry; view: ListView }) {
@@ -258,14 +315,16 @@ function Row({ entry, view }: { entry: Entry; view: ListView }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const rowRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (isActive) rowRef.current?.scrollIntoView?.({ block: "nearest" });
+    // Not while searching: typing must not scroll the box out of sight.
+    if (isActive && !view.isSearching)
+      rowRef.current?.scrollIntoView?.({ block: "nearest" });
   }, [isActive]);
   const open = (event: MouseEvent) => {
     // Modified clicks keep the anchor's own behaviour (new tab or window).
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
       return;
     event.preventDefault();
-    view.onOpen(thread);
+    view.onOpen(thread.id);
   };
   return (
     <li>
@@ -312,17 +371,7 @@ function Row({ entry, view }: { entry: Entry; view: ListView }) {
               <Count glyph="✓" count={below.unread} label="finished, unread" />
               <Count glyph="✕" count={below.failed} label="failed" />
             </span>
-            {view.showProject && projectName && (
-              <span className="flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground">
-                <span
-                  aria-hidden
-                  data-project-dot
-                  className="size-1.5 rounded-full"
-                  style={{ backgroundColor: projectColor(thread.projectId) }}
-                />
-                {projectTag(projectName)}
-              </span>
-            )}
+            <ProjectTag projectId={thread.projectId} view={view} />
             <span className="w-6 shrink-0 text-right text-xs text-muted-foreground">
               {age(thread.latestAttentionAt, view.now)}
             </span>
@@ -405,6 +454,101 @@ function Note({ children }: { children: ReactNode }) {
   return <p className="px-2 py-1 text-xs text-muted-foreground">{children}</p>;
 }
 
+function SearchBox({
+  value,
+  onChange,
+  isCompact,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  isCompact: boolean;
+}) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  return (
+    <div className="relative">
+      <input
+        ref={inputRef}
+        type="text"
+        enterKeyHint="search"
+        aria-label="Search threads"
+        placeholder="Search"
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key !== "Escape" || !value) return;
+          // This Escape clears the search and does nothing else.
+          event.preventDefault();
+          event.stopPropagation();
+          onChange("");
+        }}
+        // Under 16px, phones zoom the page when the field is focused.
+        className={`h-7 w-full rounded-md border border-border bg-background pl-2 pr-7 text-foreground ${isCompact ? "text-base" : "text-xs"}`}
+      />
+      {value && (
+        <button
+          type="button"
+          aria-label="Clear search"
+          onClick={() => {
+            onChange("");
+            inputRef.current?.focus();
+          }}
+          className="absolute inset-y-0 right-0 w-7 text-muted-foreground hover:text-foreground"
+        >
+          ✕
+        </button>
+      )}
+    </div>
+  );
+}
+
+function MessageResults({
+  search,
+  view,
+}: {
+  search: NonNullable<ReturnType<typeof useMessageSearch>>;
+  view: ListView;
+}) {
+  if (search.status === "ready" && search.matches.length === 0) return null;
+  return (
+    <section aria-label="In messages">
+      <div className="flex h-6 items-center px-2 text-xs font-medium text-muted-foreground">
+        In messages
+      </div>
+      {search.status === "loading" && <Note>Searching messages…</Note>}
+      {search.status === "error" && <Note>Could not search messages.</Note>}
+      {search.status === "ready" && (
+        <ul>
+          {search.matches.map((match: MessageMatch) => (
+            <li key={match.threadId}>
+              <button
+                type="button"
+                onClick={() => view.onOpen(match.threadId)}
+                aria-current={
+                  match.threadId === view.activeThreadId ? "page" : undefined
+                }
+                className="flex w-full flex-col rounded-md py-1 pl-4 pr-2 text-left hover:bg-sidebar-accent aria-[current=page]:bg-sidebar-accent"
+              >
+                <span className="flex w-full items-center gap-1.5">
+                  <span
+                    data-thread-title
+                    className="min-w-0 flex-1 truncate text-sm"
+                  >
+                    {match.title}
+                  </span>
+                  <ProjectTag projectId={match.projectId} view={view} />
+                </span>
+                <span className="w-full truncate text-[11px] text-muted-foreground">
+                  {match.snippet}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
 function InboxList({
   activeThreadId,
   isCompactViewport,
@@ -419,6 +563,9 @@ function InboxList({
   const [flippedGroups, flipGroup] = useFlipped(GROUPS_KEY);
   const [expanded, flipExpanded] = useFlipped(EXPANDED_KEY);
   const [recentLimit, setRecentLimit] = useState(RECENT_PAGE);
+  const [typed, setTyped] = useState("");
+  const query = typed.trim();
+  const isSearching = query !== "";
   const projectNames = new Map(projects.map((p) => [p.id, p.name]));
   // A deleted project must not leave the list silently filtered to nothing.
   const projectId = projectNames.has(storedProject) ? storedProject : null;
@@ -428,6 +575,23 @@ function InboxList({
     isLoaded,
     { projectId, now, dismissals },
   );
+
+  const shownGroups = isSearching ? searchGroups(groups, query) : groups;
+  const titleMatches = new Set(
+    Object.values(shownGroups).flatMap((entries) =>
+      entries.map((entry) => entry.thread.id),
+    ),
+  );
+  const search = useMessageSearch(
+    query,
+    (match) =>
+      !titleMatches.has(match.threadId) &&
+      (projectId === null || match.projectId === projectId),
+  );
+  const hasNoMatches =
+    isSearching &&
+    titleMatches.size === 0 &&
+    (!search || (search.status === "ready" && search.matches.length === 0));
 
   if (status === "loading") return <Note>Loading threads…</Note>;
   if (status === "error") return <Note>Could not load threads.</Note>;
@@ -457,6 +621,12 @@ function InboxList({
   };
   const view: ListView = {
     projectNames,
+    colors: projectColors(
+      threads
+        .filter((thread) => !thread.isHidden && !thread.isArchived)
+        .map((thread) => thread.projectId),
+    ),
+    isSearching,
     showProject: projectId === null,
     now,
     activeThreadId,
@@ -464,8 +634,8 @@ function InboxList({
     isExpanded: (threadId) =>
       expanded.has(threadId) || (pin?.parents.has(threadId) ?? false),
     onToggle: toggleParent,
-    onOpen: (thread) => {
-      navigate.toThread(thread.id);
+    onOpen: (threadId) => {
+      navigate.toThread(threadId);
       onNavigate();
     },
     onMarkRead: markRead,
@@ -474,7 +644,7 @@ function InboxList({
 
   return (
     <div className="flex flex-col gap-2 px-2 pb-2">
-      <div className="px-1 text-xs">
+      <div className="flex flex-col gap-1 px-1 text-xs">
         <select
           aria-label="Project"
           value={projectId ?? ""}
@@ -488,13 +658,19 @@ function InboxList({
             </option>
           ))}
         </select>
+        <SearchBox
+          value={typed}
+          onChange={setTyped}
+          isCompact={isCompactViewport}
+        />
       </div>
-      {quiet && <Note>Nothing needs you</Note>}
+      {quiet && !isSearching && <Note>Nothing needs you</Note>}
       {GROUPS.map(({ id, label }) => {
-        const all = groups[id];
+        const all = shownGroups[id];
         if (all.length === 0) return null;
         const isRecent = id === "recent";
-        const isOpen = pin?.group === id || isOpenByChoice(id);
+        // A search opens every group, so that no match stays out of sight.
+        const isOpen = isSearching || pin?.group === id || isOpenByChoice(id);
         // Recent is paged, but always far enough to reach the open thread.
         const shown = !isRecent
           ? all.length
@@ -509,8 +685,9 @@ function InboxList({
               <button
                 type="button"
                 aria-expanded={isOpen}
+                disabled={isSearching}
                 onClick={() => toggleGroup(id)}
-                className="flex flex-1 items-center gap-1.5 text-left hover:text-foreground"
+                className="flex flex-1 items-center gap-1.5 text-left enabled:hover:text-foreground"
               >
                 <span aria-hidden className="w-3 text-center">
                   {isOpen ? "▾" : "▸"}
@@ -544,6 +721,8 @@ function InboxList({
           </section>
         );
       })}
+      {search && <MessageResults search={search} view={view} />}
+      {hasNoMatches && <Note>No matches</Note>}
     </div>
   );
 }
