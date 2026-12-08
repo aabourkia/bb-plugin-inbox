@@ -14,10 +14,10 @@ import type {
   PluginSidebarThread,
   PluginThreadListProps,
 } from "@get-bb/plugin-sdk/app";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { MouseEvent, ReactNode } from "react";
-import { GROUPS, groupThreads } from "./groups";
-import type { Dismissals, Entry, GroupId } from "./groups";
+import { GROUPS, groupThreads, pathTo } from "./groups";
+import type { Dismissals, Entry, GroupId, Place } from "./groups";
 import type { rpcContract } from "./server";
 
 const PROJECT_KEY = "bb-plugin-inbox:project";
@@ -68,10 +68,12 @@ function useFlipped(key: string) {
 function useDismissals() {
   const rpc = useRpc<typeof rpcContract>();
   const [dismissals, setDismissals] = useState<Dismissals>({});
+  const [isLoaded, setLoaded] = useState(false);
   // Merged, not replaced: a load already in flight can be older than a click.
   // If this fails, failures just stay listed until the next load.
   const load = () => {
     rpc.call("dismissals").then((saved) => {
+      setLoaded(true);
       setDismissals((current) => {
         const merged = { ...current };
         for (const [id, at] of Object.entries(saved))
@@ -94,7 +96,63 @@ function useDismissals() {
         load();
       });
   };
-  return [dismissals, dismiss] as const;
+  return { dismissals, isLoaded, dismiss };
+}
+
+/**
+ * The open thread: where it and its parents stay listed, and what is held open
+ * so that its row shows.
+ */
+interface Pin {
+  threadId: string;
+  /** Taken before the dismissals arrived, a pin is retaken when they do. */
+  isSettled: boolean;
+  held: ReadonlyMap<string, Place>;
+  group: GroupId | null;
+  parents: ReadonlySet<string>;
+}
+
+/**
+ * The list with the open thread held where it was when it was opened, so that
+ * reading it does not move it out from under the user.
+ */
+function usePinnedGroups(
+  threads: readonly PluginSidebarThread[],
+  activeThreadId: string | null,
+  isSettled: boolean,
+  options: { projectId: string | null; now: number; dismissals: Dismissals },
+) {
+  const [pin, setPin] = useState<Pin | null>(null);
+  const list = (held: Pin["held"] = new Map()) =>
+    groupThreads(threads, { ...options, held });
+  let groups = list(pin?.held);
+  let current = pin;
+  if (pin?.threadId !== activeThreadId || pin?.isSettled !== isSettled)
+    current = null;
+  if (activeThreadId !== null && !current) {
+    // Taken from what is on screen, so opening a thread moves nothing.
+    for (const [group, entries] of Object.entries(groups)) {
+      const path = pathTo(entries, activeThreadId);
+      if (!path) continue;
+      current = {
+        threadId: activeThreadId,
+        isSettled,
+        held: new Map(
+          path.map((entry, depth) => [
+            entry.thread.id,
+            { ...entry.place, ownRow: depth === 0 },
+          ]),
+        ),
+        group: group as GroupId,
+        parents: new Set(path.slice(0, -1).map((entry) => entry.thread.id)),
+      };
+    }
+  }
+  if (current !== pin) {
+    setPin(current);
+    groups = list(current?.held);
+  }
+  return [groups, current, setPin] as const;
 }
 
 /** The current time, refreshed so ages do not go stale on a quiet list. */
@@ -178,7 +236,7 @@ interface ListView {
   now: number;
   activeThreadId: string | null;
   isCompact: boolean;
-  expanded: ReadonlySet<unknown>;
+  isExpanded: (threadId: string) => boolean;
   onToggle: (threadId: string) => void;
   onOpen: (thread: PluginSidebarThread) => void;
   onMarkRead: (thread: PluginSidebarThread) => void;
@@ -196,8 +254,12 @@ function Row({ entry, view }: { entry: Entry; view: ListView }) {
       : "pr-14";
   const projectName = view.projectNames.get(thread.projectId);
   const isActive = thread.id === view.activeThreadId;
-  const isExpanded = view.expanded.has(thread.id);
+  const isExpanded = view.isExpanded(thread.id);
   const [menuOpen, setMenuOpen] = useState(false);
+  const rowRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (isActive) rowRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [isActive]);
   const open = (event: MouseEvent) => {
     // Modified clicks keep the anchor's own behaviour (new tab or window).
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
@@ -208,6 +270,7 @@ function Row({ entry, view }: { entry: Entry; view: ListView }) {
   return (
     <li>
       <div
+        ref={rowRef}
         className={`group relative flex min-h-7 items-center rounded-md hover:bg-sidebar-accent ${isActive ? "bg-sidebar-accent" : ""}`}
       >
         {children.length > 0 && (
@@ -351,19 +414,24 @@ function InboxList({
   const navigate = useBbNavigate();
   const sdk = useSdk();
   const now = useNow();
-  const [dismissals, dismiss] = useDismissals();
+  const { dismissals, isLoaded, dismiss } = useDismissals();
   const [storedProject, setProject] = useStored(PROJECT_KEY, "");
   const [flippedGroups, flipGroup] = useFlipped(GROUPS_KEY);
   const [expanded, flipExpanded] = useFlipped(EXPANDED_KEY);
   const [recentLimit, setRecentLimit] = useState(RECENT_PAGE);
+  const projectNames = new Map(projects.map((p) => [p.id, p.name]));
+  // A deleted project must not leave the list silently filtered to nothing.
+  const projectId = projectNames.has(storedProject) ? storedProject : null;
+  const [groups, pin, setPin] = usePinnedGroups(
+    threads,
+    activeThreadId,
+    isLoaded,
+    { projectId, now, dismissals },
+  );
 
   if (status === "loading") return <Note>Loading threads…</Note>;
   if (status === "error") return <Note>Could not load threads.</Note>;
 
-  const projectNames = new Map(projects.map((p) => [p.id, p.name]));
-  // A deleted project must not leave the list silently filtered to nothing.
-  const projectId = projectNames.has(storedProject) ? storedProject : null;
-  const groups = groupThreads(threads, { projectId, now, dismissals });
   const quiet = GROUPS.every(
     ({ id }) => id === "recent" || groups[id].length === 0,
   );
@@ -371,14 +439,31 @@ function InboxList({
     // The row stays unread if this fails, so the user can simply retry.
     sdk.threads.markRead({ threadId: thread.id }).catch(console.error);
   };
+  // Recent starts closed and the rest open.
+  const isOpenByChoice = (id: GroupId) =>
+    flippedGroups.has(id) === (id === "recent");
+  // What is held open for the open thread can still be closed by hand.
+  const toggleGroup = (id: GroupId) => {
+    if (pin?.group !== id) return flipGroup(id);
+    setPin({ ...pin, group: null });
+    if (isOpenByChoice(id)) flipGroup(id);
+  };
+  const toggleParent = (threadId: string) => {
+    if (!pin?.parents.has(threadId)) return flipExpanded(threadId);
+    const parents = new Set(pin.parents);
+    parents.delete(threadId);
+    setPin({ ...pin, parents });
+    if (expanded.has(threadId)) flipExpanded(threadId);
+  };
   const view: ListView = {
     projectNames,
     showProject: projectId === null,
     now,
     activeThreadId,
     isCompact: isCompactViewport,
-    expanded,
-    onToggle: flipExpanded,
+    isExpanded: (threadId) =>
+      expanded.has(threadId) || (pin?.parents.has(threadId) ?? false),
+    onToggle: toggleParent,
     onOpen: (thread) => {
       navigate.toThread(thread.id);
       onNavigate();
@@ -409,16 +494,22 @@ function InboxList({
         const all = groups[id];
         if (all.length === 0) return null;
         const isRecent = id === "recent";
-        // Recent starts closed and the rest open.
-        const isOpen = flippedGroups.has(id) === isRecent;
-        const rows = !isOpen ? [] : isRecent ? all.slice(0, recentLimit) : all;
+        const isOpen = pin?.group === id || isOpenByChoice(id);
+        // Recent is paged, but always far enough to reach the open thread.
+        const shown = !isRecent
+          ? all.length
+          : Math.max(
+              recentLimit,
+              all.findIndex((entry) => pin?.held.has(entry.thread.id)) + 1,
+            );
+        const rows = isOpen ? all.slice(0, shown) : [];
         return (
           <section key={id} aria-label={label}>
             <div className="flex h-6 items-center justify-between px-2 text-xs font-medium text-muted-foreground">
               <button
                 type="button"
                 aria-expanded={isOpen}
-                onClick={() => flipGroup(id)}
+                onClick={() => toggleGroup(id)}
                 className="flex flex-1 items-center gap-1.5 text-left hover:text-foreground"
               >
                 <span aria-hidden className="w-3 text-center">
@@ -441,10 +532,10 @@ function InboxList({
                 <Row key={entry.thread.id} entry={entry} view={view} />
               ))}
             </ul>
-            {isRecent && isOpen && all.length > recentLimit && (
+            {isOpen && all.length > shown && (
               <button
                 type="button"
-                onClick={() => setRecentLimit(recentLimit + RECENT_PAGE)}
+                onClick={() => setRecentLimit(shown + RECENT_PAGE)}
                 className="px-2 py-1 text-xs text-muted-foreground hover:text-foreground"
               >
                 Show more

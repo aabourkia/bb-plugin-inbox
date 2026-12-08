@@ -16,6 +16,13 @@ collapsed.
 
 Hidden and archived threads are left out.
 
+## The open thread
+
+The thread you have open stays where it was, even once it is read, until you
+open another one. Opening a thread from a link expands its group and parents and
+scrolls to it. A project filter that excludes it still applies. Dismissing it
+moves it at once.
+
 ## Failed
 
 Reading a failure does not remove it: it stays in Failed, dimmed. It leaves when
