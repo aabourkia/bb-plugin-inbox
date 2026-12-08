@@ -197,17 +197,19 @@ function Glyph({ group }: { group: GroupId }) {
   );
 }
 
-/** Far enough apart to tell apart as 6px dots. No two of one hue. */
-const PALETTE = [
-  "#e5484d", // red
-  "#e2b007", // yellow
-  "#2f9e44", // green
-  "#12b5cb", // cyan
-  "#3b5bdb", // blue
-  "#8347c9", // purple
-  "#d6409f", // magenta
-  "#8b8d98", // grey
+/** Told apart as 6px dots. Each has its hue, which grey does not have. */
+const PALETTE: readonly { color: string; hue: number | null }[] = [
+  { color: "#e5484d", hue: 358 }, // red
+  { color: "#e2b007", hue: 46 }, // yellow
+  { color: "#2f9e44", hue: 131 }, // green
+  { color: "#12b5cb", hue: 187 }, // cyan
+  { color: "#3b5bdb", hue: 228 }, // blue
+  { color: "#8347c9", hue: 268 }, // purple
+  { color: "#d6409f", hue: 322 }, // magenta
+  { color: "#8b8d98", hue: null }, // grey
 ];
+/** Hues closer than this, in degrees, can be mistaken for each other. */
+const NEAR_HUE = 80;
 
 function paletteSlot(projectId: string) {
   let hash = 0;
@@ -216,20 +218,30 @@ function paletteSlot(projectId: string) {
   return hash % PALETTE.length;
 }
 
+function isNear(a: number | null, b: number | null) {
+  if (a === null || b === null) return a === b;
+  const apart = Math.abs(a - b);
+  return Math.min(apart, 360 - apart) < NEAR_HUE;
+}
+
 /**
- * A colour per project: the one its id hashes to, or the next free one. Up to
- * as many projects as there are colours, no two share one.
+ * A colour per project, searching on from the one its id hashes to: first for
+ * a colour unlike any taken, then for any free one. Up to as many projects as
+ * there are colours, no two share one.
  */
 function projectColors(projectIds: Iterable<string>) {
   const colors = new Map<string, string>();
-  const taken = new Set<number>();
+  const taken: (typeof PALETTE)[number][] = [];
   // In id order, so the same projects always get the same colours.
   for (const id of [...new Set(projectIds)].sort()) {
-    let slot = paletteSlot(id);
-    for (let tries = 1; tries < PALETTE.length && taken.has(slot); tries++)
-      slot = (slot + 1) % PALETTE.length;
-    taken.add(slot);
-    colors.set(id, PALETTE[slot]!);
+    const start = paletteSlot(id);
+    const inTurn = [...PALETTE.slice(start), ...PALETTE.slice(0, start)];
+    const pick =
+      inTurn.find((one) => !taken.some((used) => isNear(one.hue, used.hue))) ??
+      inTurn.find((one) => !taken.includes(one)) ??
+      inTurn[0]!;
+    taken.push(pick);
+    colors.set(id, pick.color);
   }
   return colors;
 }
@@ -292,7 +304,8 @@ function ProjectTag({
         className="size-1.5 rounded-full"
         style={{
           backgroundColor:
-            view.colors.get(projectId) ?? PALETTE[paletteSlot(projectId)],
+            view.colors.get(projectId) ??
+            PALETTE[paletteSlot(projectId)]!.color,
         }}
       />
       {projectTag(name)}

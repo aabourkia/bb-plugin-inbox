@@ -861,6 +861,29 @@ describe("project tag", () => {
         ).toBeGreaterThan(30);
   });
 
+  it("keeps a few projects well apart, not on neighbouring colours", () => {
+    for (let set = 0; set < 40; set++) {
+      const few = [0, 1, 2].map((i) => ({
+        ...projects[0]!,
+        id: `proj_${set}_${i}`,
+        name: `P${i}`,
+      }));
+      const slot = render(
+        few.map(({ id }) => thread(id, { projectId: id, isUnread: true })),
+        { projects: few },
+      );
+      const hues = few
+        .map(({ id }) => hueOf(dot(slot, id).style.backgroundColor))
+        .filter((hue) => hue !== null);
+      for (const [i, a] of hues.entries())
+        for (const b of hues.slice(i + 1))
+          expect(
+            Math.min(Math.abs(a - b), 360 - Math.abs(a - b)),
+          ).toBeGreaterThan(75);
+      slot.lifecycle.unmount();
+    }
+  });
+
   it("hides the tag when one project is selected", () => {
     const slot = render([thread("a", { isUnread: true })]);
     expect(row(slot, "a").textContent).toContain("Alp");
