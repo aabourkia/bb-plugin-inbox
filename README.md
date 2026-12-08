@@ -8,7 +8,7 @@ Each thread is in the first group it matches, newest first:
 1. **Needs you**: a question or approval is waiting.
 2. **Failed**: the last turn ended in an error, or a queued message failed to send.
 3. **Unread**: new output, and the thread is not running.
-4. **Working**: running, or a thread below it is.
+4. **Working**: running, or read with a running thread below it.
 5. **Recent**: everything else; 20 rows at a time.
 
 Click a group header to collapse it. The count stays visible. Recent starts
@@ -16,8 +16,9 @@ collapsed.
 
 Hidden and archived threads are left out.
 
-A parent with a running child (at any depth) is in **Working** even if it is idle,
-so a coordinator waiting on its children never sinks into collapsed Recent.
+A read parent with a running child (at any depth) is in **Working** even if it is
+idle, so a coordinator waiting on its children never sinks into collapsed Recent.
+An unread one stays in **Unread** and shows the running count (`◌1`).
 
 ## Search
 

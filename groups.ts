@@ -75,8 +75,10 @@ function groupOf(
   if (thread.hasPendingInteraction) return "needs";
   const failure = failureOf(thread, now, dismissals);
   if (failure === "open") return "failed";
-  if (isRunning(thread) || isWaitingOnChildren) return "working";
-  return thread.isUnread && failure === "none" ? "unread" : "recent";
+  if (isRunning(thread)) return "working";
+  if (thread.isUnread && failure === "none") return "unread";
+  // Unread output outranks this, so its dot is not lost.
+  return isWaitingOnChildren ? "working" : "recent";
 }
 
 /** The threads with a running thread somewhere below them. */

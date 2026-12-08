@@ -455,8 +455,8 @@ describe("parents and children", () => {
 
     expect(titles(slot, "Needs you")).toEqual(["asks"]);
     expect(titles(slot, "Failed")).toEqual(["broke"]);
-    expect(titles(slot, "Unread")).toEqual([]);
-    expect(titles(slot, "Working")).toEqual(["boss"]);
+    expect(titles(slot, "Unread")).toEqual(["boss"]);
+    expect(titles(slot, "Working")).toEqual([]);
     expect(row(slot, "asks").textContent).toContain("in: boss");
     expect(row(slot, "broke").textContent).toContain("in: boss");
     expect(slot.queryByRole("region", { name: "Recent" })).toBeNull();
@@ -482,7 +482,7 @@ describe("parents and children", () => {
     const threads = [
       thread("boss", { isUnread: true }),
       child("done", { isUnread: true, latestAttentionAt: 3 }),
-      child("seen", { latestAttentionAt: 2 }),
+      child("busy", { status: "active", latestAttentionAt: 2 }),
       child("asks", { hasPendingInteraction: true }),
       thread("loner", { isUnread: true, latestAttentionAt: 0 }),
     ];
@@ -495,13 +495,13 @@ describe("parents and children", () => {
     ).toBeNull();
 
     fireEvent.click(toggle(first, "boss"));
-    expect(titles(first, "Unread")).toEqual(["boss", "done", "seen", "loner"]);
+    expect(titles(first, "Unread")).toEqual(["boss", "done", "busy", "loner"]);
     expect(row(first, "done").textContent).not.toContain("in:");
     expect(first.inspection.navigateCalls).toEqual([]);
 
     first.lifecycle.unmount();
     const second = render(threads);
-    expect(titles(second, "Unread")).toEqual(["boss", "done", "seen", "loner"]);
+    expect(titles(second, "Unread")).toEqual(["boss", "done", "busy", "loner"]);
     fireEvent.click(toggle(second, "boss"));
     expect(titles(second, "Unread")).toEqual(["boss", "loner"]);
   });
@@ -533,6 +533,17 @@ describe("a parent with running children", () => {
 
     expect(titles(slot, "Working")).toEqual(["boss"]);
     expect(slot.queryByRole("region", { name: "Recent" })).toBeNull();
+  });
+
+  it("stays in Unread while it is unread, counting what runs", () => {
+    const slot = render([
+      thread("boss", { isUnread: true }),
+      running("kid", "boss"),
+    ]);
+
+    expect(titles(slot, "Unread")).toEqual(["boss"]);
+    expect(titles(slot, "Working")).toEqual([]);
+    expect(row(slot, "boss").textContent).toContain("◌1");
   });
 
   it("is working however deep the running thread is", () => {
