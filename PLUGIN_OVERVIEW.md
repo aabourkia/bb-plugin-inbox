@@ -1,21 +1,12 @@
-Keep a todo list beside the work it belongs to, in the sidebar and in
-your agent threads.
+See what needs you first. Inbox replaces the sidebar thread list with one-line
+rows grouped by what they want from you.
 
 ## What you get
 
-- An **Example todos** page in the left sidebar that adds, completes, and
-  removes todos.
-- A `bb inbox` command that does the same from a terminal.
-- Live updates, so a change made in one place reaches every open page at once.
+- Groups for threads that need an answer, failed, are unread, are working, or
+  are done with.
+- A project filter, and child threads kept out of the way until they need you.
+- Mark one or all unread threads read, plus bb's own thread menu on every row.
 
-## How it works
-
-The todos live in this plugin's own storage on the BB server, one list per
-installation. Nothing leaves the machine, and the plugin needs no account, API
-key, or external service.
-
-## For agents
-
-The bundled skill tells an agent to read the list with `bb inbox list`, add
-one todo at a time with `bb inbox add`, and close finished work with
-`bb inbox done`.
+Switch back to bb's list at any time under Settings, Appearance, Sidebar. Inbox
+stores nothing on the server.
