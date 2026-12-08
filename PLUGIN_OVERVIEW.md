@@ -1,12 +1,13 @@
-See what needs you first. Inbox replaces the sidebar thread list with one-line
+See what needs you first. Inbox replaces the sidebar thread list with compact
 rows grouped by what they want from you.
 
 ## What you get
 
-- Groups for threads that need an answer, failed, are unread, are working, or
-  are done with.
-- A project filter, and child threads kept out of the way until they need you.
-- Mark one or all unread threads read, plus bb's own thread menu on every row.
+- Collapsible groups for threads that need an answer, failed, are unread, are
+  working, or are done with.
+- Child threads rolled into their parent until they need you or fail.
+- Failures that stay until you dismiss them, on every device.
+- A project filter, mark-read actions, and bb's own thread menu on every row.
 
-Switch back to bb's list at any time under Settings, Appearance, Sidebar. Inbox
-stores nothing on the server.
+Switch back to bb's list at any time under Settings, Appearance, Sidebar. The
+only thing Inbox stores on the server is which failures you dismissed.

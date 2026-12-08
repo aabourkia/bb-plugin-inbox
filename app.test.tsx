@@ -1,8 +1,11 @@
 // @vitest-environment jsdom
 import type { PluginSidebarThread } from "@get-bb/plugin-sdk/app";
+import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
-import { cleanup, fireEvent, within } from "@testing-library/react";
+import { cleanup, fireEvent, waitFor } from "@testing-library/react";
+import { createElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import plugin from "./server";
 
 const app = await loadPluginApp(() => import("./app"));
 
@@ -10,6 +13,10 @@ afterEach(() => {
   cleanup();
   localStorage.clear();
 });
+
+// Failures expire after a week, so fixtures happen "a minute ago".
+const NOW = Date.now() - 60_000;
+const DAY = 86_400_000;
 
 function thread(id: string, over: Partial<PluginSidebarThread> = {}) {
   return {
@@ -48,18 +55,43 @@ function thread(id: string, over: Partial<PluginSidebarThread> = {}) {
     isHidden: false,
     environment: null,
     host: null,
-    createdAt: 1,
-    updatedAt: 1,
-    lastReadAt: 1,
-    latestAttentionAt: 1,
+    createdAt: NOW,
+    updatedAt: NOW,
+    lastReadAt: NOW,
+    latestAttentionAt: NOW,
     ...over,
   } satisfies PluginSidebarThread;
 }
 
 const projects = [
-  { id: "p1", name: "Alpha", isPersonal: false, href: "/a", settingsHref: "/as" },
-  { id: "p2", name: "Beta", isPersonal: false, href: "/b", settingsHref: "/bs" },
+  {
+    id: "p1",
+    name: "Alpha",
+    isPersonal: false,
+    href: "/a",
+    settingsHref: "/as",
+  },
+  {
+    id: "p2",
+    name: "Beta",
+    isPersonal: false,
+    href: "/b",
+    settingsHref: "/bs",
+  },
 ];
+
+/** The real server.ts on a fake host, reachable the way a client reaches it. */
+async function startServer() {
+  const { bb, harness } = createFakePluginHost({ pluginId: "inbox" });
+  await plugin(bb);
+  return {
+    harness,
+    rpc: {
+      dismissals: () => harness.callRpc("dismissals", null),
+      dismiss: (input: unknown) => harness.callRpc("dismiss", input),
+    },
+  };
+}
 
 function render(
   threads: PluginSidebarThread[],
@@ -67,6 +99,7 @@ function render(
     activeThreadId?: string | null;
     onNavigate?: () => void;
     markRead?: (args: { threadId: string }) => unknown;
+    server?: Awaited<ReturnType<typeof startServer>>;
   } = {},
 ) {
   return renderSlot(
@@ -80,6 +113,10 @@ function render(
     },
     {
       sidebarThreads: { threads, projects },
+      rpc: options.server?.rpc ?? {
+        dismissals: () => ({}),
+        dismiss: () => null,
+      },
       sdk: {
         threads: {
           markRead: (options.markRead ?? (async () => ({}))) as never,
@@ -132,18 +169,6 @@ describe("grouping", () => {
     expect(titles(slot, "Recent")).toEqual(["old"]);
   });
 
-  // bb reports "unread-error" for root threads only: a failed child says "none".
-  it("counts an unread errored child as failed, and a read one as recent", () => {
-    const child = { parentThreadId: "x", status: "error" } as const;
-    const slot = render([
-      thread("kid-new", { ...child, isUnread: true }),
-      thread("kid-seen", child),
-    ]);
-
-    expect(titles(slot, "Failed")).toEqual(["kid-new"]);
-    expect(slot.queryByText("kid-seen")).toBeNull();
-  });
-
   it("does not call an idle thread working while its host is away", () => {
     const slot = render([
       thread("away", { runtimeStatus: "waiting-for-host", isUnread: true }),
@@ -155,8 +180,16 @@ describe("grouping", () => {
   it("sorts newest first by latestAttentionAt, then updatedAt", () => {
     const slot = render([
       thread("older", { isUnread: true, latestAttentionAt: 10, updatedAt: 99 }),
-      thread("tie-low", { isUnread: true, latestAttentionAt: 20, updatedAt: 1 }),
-      thread("tie-high", { isUnread: true, latestAttentionAt: 20, updatedAt: 2 }),
+      thread("tie-low", {
+        isUnread: true,
+        latestAttentionAt: 20,
+        updatedAt: 1,
+      }),
+      thread("tie-high", {
+        isUnread: true,
+        latestAttentionAt: 20,
+        updatedAt: 2,
+      }),
     ]);
 
     expect(titles(slot, "Unread")).toEqual(["tie-high", "tie-low", "older"]);
@@ -181,9 +214,7 @@ describe("grouping", () => {
   });
 
   it("caps recent at 20 until asked for more", () => {
-    const slot = render(
-      Array.from({ length: 25 }, (_, i) => thread(`r${i}`)),
-    );
+    const slot = render(Array.from({ length: 25 }, (_, i) => thread(`r${i}`)));
 
     fireEvent.click(slot.getByRole("button", { name: /^Recent/ }));
     expect(titles(slot, "Recent")).toHaveLength(20);
@@ -194,30 +225,6 @@ describe("grouping", () => {
 });
 
 describe("filters", () => {
-  const family = [
-    thread("kid-ask", { parentThreadId: "x", hasPendingInteraction: true }),
-    thread("kid-fail", { parentThreadId: "x", queuedWork: "failed" }),
-    thread("kid-unread", { parentThreadId: "x", isUnread: true }),
-    thread("root-unread", { isUnread: true }),
-  ];
-
-  it("shows children only when they need me, until the toggle is off", () => {
-    const slot = render(family);
-
-    expect(titles(slot, "Needs you")).toEqual(["kid-ask"]);
-    expect(titles(slot, "Failed")).toEqual(["kid-fail"]);
-    expect(titles(slot, "Unread")).toEqual(["root-unread"]);
-
-    fireEvent.click(
-      slot.getByRole("checkbox", {
-        name: "Hide child threads unless they need me",
-      }),
-    );
-
-    expect(titles(slot, "Unread")).toEqual(["kid-unread", "root-unread"]);
-    within(slot.getByRole("region", { name: "Unread" })).getByText("↳");
-  });
-
   it("filters by project and remembers the choice", () => {
     const threads = [
       thread("a", { isUnread: true }),
@@ -239,6 +246,475 @@ describe("filters", () => {
     const slot = render([thread("a", { isUnread: true })]);
 
     expect(titles(slot, "Unread")).toEqual(["a"]);
+  });
+});
+
+/** The row of one thread, without the rows of any expanded children. */
+function row(slot: Slot, id: string) {
+  const title = [
+    ...slot.container.querySelectorAll("[data-thread-title]"),
+  ].find((node) => node.textContent === id);
+  if (!title) throw new Error(`No row for ${id}`);
+  return title.closest("a")!;
+}
+
+const toggle = (slot: Slot, id: string) =>
+  slot.getByRole("button", { name: `Child threads of ${id}` });
+
+describe("failed", () => {
+  // bb reports "unread-error" for root threads only: a failed child says "none".
+  const failed = (id: string, over: Partial<PluginSidebarThread> = {}) =>
+    thread(id, { status: "error", ...over });
+
+  const openRecent = (slot: Slot) =>
+    fireEvent.click(slot.getByRole("button", { name: /^Recent/ }));
+
+  const dismiss = (slot: Slot, id: string) =>
+    fireEvent.click(slot.getByRole("button", { name: `Dismiss ${id}` }));
+
+  it("keeps a read failed child in Failed, dimmed", () => {
+    const slot = render([
+      thread("boss", { isUnread: true }),
+      failed("kid-new", { parentThreadId: "boss", isUnread: true }),
+      failed("kid-seen", { parentThreadId: "boss" }),
+    ]);
+
+    expect(titles(slot, "Failed")).toEqual(["kid-new", "kid-seen"]);
+    expect(row(slot, "kid-seen").textContent).toContain("in: boss");
+    expect(row(slot, "kid-seen").className).toContain("opacity-60");
+    expect(row(slot, "kid-new").className).not.toContain("opacity-60");
+  });
+
+  it("counts failed children on the parent row", () => {
+    const slot = render([
+      thread("boss", { isUnread: true }),
+      failed("k1", { parentThreadId: "boss" }),
+      failed("k2", { parentThreadId: "boss" }),
+    ]);
+
+    expect(row(slot, "boss").textContent).toContain("✕2");
+  });
+
+  it("moves a dismissed failure to Recent on every device", async () => {
+    const server = await startServer();
+    const threads = [failed("boom"), failed("other")];
+    const laptop = render(threads, { server });
+
+    dismiss(laptop, "boom");
+    await waitFor(() => expect(titles(laptop, "Failed")).toEqual(["other"]));
+    openRecent(laptop);
+    expect(titles(laptop, "Recent")).toEqual(["boom"]);
+    expect(laptop.inspection.navigateCalls).toEqual([]);
+    await waitFor(() => expect(server.harness.realtimeSignals).toHaveLength(1));
+
+    laptop.lifecycle.unmount();
+    localStorage.clear();
+    const phone = render(threads, { server });
+    await waitFor(() => expect(titles(phone, "Failed")).toEqual(["other"]));
+  });
+
+  it("refreshes an open list when another device dismisses", async () => {
+    const server = await startServer();
+    const slot = render([failed("boom")], { server });
+    await server.harness.callRpc("dismiss", {
+      threadId: "boom",
+      failedAt: NOW,
+    });
+
+    await slot.behavior.emitRealtime("dismissals", null);
+
+    await waitFor(() => expect(titles(slot, "Failed")).toEqual([]));
+  });
+
+  it("shows a thread again when it fails after being dismissed", async () => {
+    const server = await startServer();
+    await server.harness.callRpc("dismiss", {
+      threadId: "boom",
+      failedAt: NOW - 1,
+    });
+    await server.harness.callRpc("dismiss", {
+      threadId: "quiet",
+      failedAt: NOW,
+    });
+
+    const slot = render([failed("boom"), failed("quiet")], { server });
+
+    await waitFor(() => expect(titles(slot, "Failed")).toEqual(["boom"]));
+  });
+
+  it("lets failures older than 7 days fall to Recent", () => {
+    const slot = render([
+      failed("fresh", { latestAttentionAt: NOW - 6 * DAY }),
+      failed("stale", { latestAttentionAt: NOW - 8 * DAY, isUnread: true }),
+    ]);
+
+    expect(titles(slot, "Failed")).toEqual(["fresh"]);
+    openRecent(slot);
+    expect(titles(slot, "Recent")).toEqual(["stale"]);
+  });
+
+  // A send that fails does not move latestAttentionAt, which can be old.
+  it("keeps a new queued-send failure on a long-idle thread", () => {
+    const slot = render([
+      thread("stuck", {
+        queuedWork: "failed",
+        latestAttentionAt: NOW - 30 * DAY,
+      }),
+    ]);
+
+    expect(titles(slot, "Failed")).toEqual(["stuck"]);
+  });
+
+  it("brings the failure back when saving the dismissal fails", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const slot = render([failed("boom")], {
+      server: {
+        harness: null as never,
+        rpc: {
+          dismissals: async () => ({}),
+          dismiss: async () => {
+            throw new Error("offline");
+          },
+        },
+      },
+    });
+
+    dismiss(slot, "boom");
+
+    await waitFor(() => expect(titles(slot, "Failed")).toEqual(["boom"]));
+    expect(log).toHaveBeenCalled();
+    log.mockRestore();
+  });
+
+  it("offers Dismiss on failed rows only", () => {
+    const slot = render([thread("fine", { isUnread: true })]);
+
+    expect(slot.queryByRole("button", { name: /^Dismiss/ })).toBeNull();
+  });
+});
+
+describe("parents and children", () => {
+  const child = (id: string, over: Partial<PluginSidebarThread> = {}) =>
+    thread(id, { parentThreadId: "boss", ...over });
+
+  it("gives a child its own row only when it needs me, naming the parent", () => {
+    const slot = render([
+      thread("boss", { isUnread: true, displayTitle: "boss" }),
+      child("asks", { hasPendingInteraction: true }),
+      child("broke", { queuedWork: "failed" }),
+      child("done", { isUnread: true }),
+      child("busy", { status: "active" }),
+      child("seen"),
+    ]);
+
+    expect(titles(slot, "Needs you")).toEqual(["asks"]);
+    expect(titles(slot, "Failed")).toEqual(["broke"]);
+    expect(titles(slot, "Unread")).toEqual(["boss"]);
+    expect(titles(slot, "Working")).toEqual([]);
+    expect(row(slot, "asks").textContent).toContain("in: boss");
+    expect(row(slot, "broke").textContent).toContain("in: boss");
+    expect(slot.queryByRole("region", { name: "Recent" })).toBeNull();
+  });
+
+  it("rolls running and unread descendants into the parent's counts", () => {
+    const slot = render([
+      thread("boss", { isUnread: true }),
+      child("r1", { status: "active" }),
+      child("r2", { status: "active" }),
+      child("u1", { isUnread: true }),
+      thread("grandkid", { parentThreadId: "u1", status: "active" }),
+      thread("quiet", { isUnread: true }),
+      thread("q-kid", { parentThreadId: "quiet" }),
+    ]);
+
+    expect(row(slot, "boss").textContent).toContain("◌3");
+    expect(row(slot, "boss").textContent).toContain("✓1");
+    expect(row(slot, "quiet").textContent).not.toMatch(/[◌✓]/);
+  });
+
+  it("expands children beneath the parent and remembers it", () => {
+    const threads = [
+      thread("boss", { isUnread: true }),
+      child("done", { isUnread: true, latestAttentionAt: 3 }),
+      child("busy", { status: "active", latestAttentionAt: 2 }),
+      child("asks", { hasPendingInteraction: true }),
+      thread("loner", { isUnread: true, latestAttentionAt: 0 }),
+    ];
+    const first = render(threads);
+
+    expect(titles(first, "Unread")).toEqual(["boss", "loner"]);
+    expect(toggle(first, "boss").getAttribute("aria-expanded")).toBe("false");
+    expect(
+      first.queryByRole("button", { name: "Child threads of loner" }),
+    ).toBeNull();
+
+    fireEvent.click(toggle(first, "boss"));
+    expect(titles(first, "Unread")).toEqual(["boss", "done", "busy", "loner"]);
+    expect(row(first, "done").textContent).not.toContain("in:");
+    expect(first.inspection.navigateCalls).toEqual([]);
+
+    first.lifecycle.unmount();
+    const second = render(threads);
+    expect(titles(second, "Unread")).toEqual(["boss", "done", "busy", "loner"]);
+    fireEvent.click(toggle(second, "boss"));
+    expect(titles(second, "Unread")).toEqual(["boss", "loner"]);
+  });
+
+  it("shows a child whose parent is not in the list as a top-level row", () => {
+    const slot = render([
+      thread("stray", { parentThreadId: "deleted", isUnread: true }),
+      thread("archived-boss", { isArchived: true }),
+      thread("widow", { parentThreadId: "archived-boss", isUnread: true }),
+      thread("hidden-boss", { isHidden: true }),
+      thread("ward", {
+        parentThreadId: "hidden-boss",
+        hasPendingInteraction: true,
+      }),
+    ]);
+
+    expect(titles(slot, "Unread")).toEqual(["stray", "widow"]);
+    expect(titles(slot, "Needs you")).toEqual(["ward"]);
+    expect(row(slot, "ward").textContent).not.toContain("in:");
+  });
+});
+
+describe("project tag", () => {
+  const dot = (slot: Slot, id: string) =>
+    row(slot, id).querySelector<HTMLElement>("[data-project-dot]")!;
+
+  it("shows a colored dot and 3 letters, with the full name in the tooltip", () => {
+    const slot = render([
+      thread("a", { isUnread: true }),
+      thread("a2", { isUnread: true }),
+      thread("b", { isUnread: true, projectId: "p2" }),
+    ]);
+
+    expect(row(slot, "a").textContent).toContain("Alp");
+    expect(row(slot, "a").textContent).not.toContain("Alpha");
+    expect(row(slot, "a").getAttribute("title")).toContain("Alpha");
+    expect(dot(slot, "a").style.backgroundColor).toBe(
+      dot(slot, "a2").style.backgroundColor,
+    );
+    expect(dot(slot, "a").style.backgroundColor).not.toBe(
+      dot(slot, "b").style.backgroundColor,
+    );
+  });
+
+  it("hides the tag when one project is selected", () => {
+    const slot = render([thread("a", { isUnread: true })]);
+    expect(row(slot, "a").textContent).toContain("Alp");
+
+    fireEvent.change(slot.getByRole("combobox", { name: "Project" }), {
+      target: { value: "p1" },
+    });
+
+    expect(row(slot, "a").textContent).not.toContain("Alp");
+    expect(dot(slot, "a")).toBeNull();
+    expect(row(slot, "a").getAttribute("title")).toContain("Alpha");
+  });
+});
+
+describe("group headers", () => {
+  const threads = [
+    thread("ask", { hasPendingInteraction: true }),
+    thread("boom", { queuedWork: "failed" }),
+    thread("new", { isUnread: true }),
+    thread("busy", { status: "active" }),
+    thread("old"),
+  ];
+  const header = (slot: Slot, label: string) =>
+    slot.getByRole("button", { name: new RegExp(`^${label} \\d`) });
+
+  it("collapses and reopens any group, remembering the choice", () => {
+    const first = render(threads);
+    for (const label of ["Needs you", "Failed", "Unread", "Working"])
+      expect(header(first, label).getAttribute("aria-expanded")).toBe("true");
+    expect(header(first, "Recent").getAttribute("aria-expanded")).toBe("false");
+
+    fireEvent.click(header(first, "Needs you"));
+    fireEvent.click(header(first, "Recent"));
+    expect(titles(first, "Needs you")).toEqual([]);
+    expect(titles(first, "Recent")).toEqual(["old"]);
+
+    first.lifecycle.unmount();
+    const second = render(threads);
+    expect(titles(second, "Needs you")).toEqual([]);
+    expect(titles(second, "Recent")).toEqual(["old"]);
+    fireEvent.click(header(second, "Needs you"));
+    expect(titles(second, "Needs you")).toEqual(["ask"]);
+  });
+
+  it("keeps the count visible while collapsed", () => {
+    const slot = render([
+      thread("u1", { isUnread: true }),
+      thread("u2", { isUnread: true }),
+    ]);
+
+    fireEvent.click(header(slot, "Unread"));
+
+    expect(titles(slot, "Unread")).toEqual([]);
+    expect(header(slot, "Unread").textContent).toContain("Unread 2");
+  });
+
+  it("ignores saved view state it cannot read", () => {
+    localStorage.setItem("bb-plugin-inbox:groups", "{not json");
+    localStorage.setItem("bb-plugin-inbox:expanded", "42");
+    const slot = render([thread("new", { isUnread: true })]);
+
+    expect(titles(slot, "Unread")).toEqual(["new"]);
+  });
+});
+
+describe("the open thread", () => {
+  /** Renders a list whose threads and open thread can change afterwards. */
+  function live(
+    initial: PluginSidebarThread[],
+    activeThreadId: string | null = null,
+  ) {
+    const threads = [...initial];
+    const slot = render(threads, { activeThreadId });
+    return Object.assign(slot, {
+      show(activeThreadId: string | null, next = [...threads]) {
+        threads.splice(0, threads.length, ...next);
+        slot.lifecycle.rerender(
+          createElement(app.threadLists[0]!.component, {
+            activeThreadId,
+            activeProjectId: null,
+            isCompactViewport: false,
+            onNavigate: () => {},
+            searchQuery: "",
+          }),
+        );
+      },
+    });
+  }
+
+  const header = (slot: Slot, label: string) =>
+    slot.getByRole("button", { name: new RegExp(`^${label} \\d`) });
+
+  const unread = (id: string, at: number, isUnread = true) =>
+    thread(id, { isUnread, latestAttentionAt: NOW - at });
+
+  it("keeps its group and position after being read, until another opens", () => {
+    const slot = live([unread("a", 1), unread("b", 2), unread("c", 3)]);
+    slot.show("b");
+
+    // Reading it, and new output arriving, must not move it.
+    slot.show("b", [unread("a", 1), unread("b", 2, false), unread("c", 3)]);
+    expect(titles(slot, "Unread")).toEqual(["a", "b", "c"]);
+    slot.show("b", [unread("a", 1), unread("b", 0, false), unread("c", 3)]);
+    expect(titles(slot, "Unread")).toEqual(["a", "b", "c"]);
+    expect(row(slot, "b").getAttribute("aria-current")).toBe("page");
+
+    slot.show("c");
+    expect(titles(slot, "Unread")).toEqual(["a", "c"]);
+    fireEvent.click(header(slot, "Recent"));
+    expect(titles(slot, "Recent")).toEqual(["b"]);
+  });
+
+  it("keeps an open child on its own row after it stops needing me", () => {
+    const boss = thread("boss", { isUnread: true });
+    const kid = (over: Partial<PluginSidebarThread>) =>
+      thread("kid", { parentThreadId: "boss", ...over });
+    const slot = live([boss, kid({ hasPendingInteraction: true })]);
+    slot.show("kid");
+
+    slot.show("kid", [boss, kid({})]);
+    expect(titles(slot, "Needs you")).toEqual(["kid"]);
+    expect(row(slot, "kid").textContent).toContain("in: boss");
+
+    slot.show("boss");
+    expect(titles(slot, "Needs you")).toEqual([]);
+    expect(titles(slot, "Unread")).toEqual(["boss"]);
+  });
+
+  it("opens the parent for a child, and keeps the parent put meanwhile", () => {
+    const boss = (isUnread: boolean) => thread("boss", { isUnread });
+    const kid = thread("kid", { parentThreadId: "boss", isUnread: true });
+    const slot = live([boss(true), kid]);
+
+    slot.show("kid");
+    expect(titles(slot, "Unread")).toEqual(["boss", "kid"]);
+    // Both get read: without a hold the parent would drop into closed Recent.
+    slot.show("kid", [boss(false), { ...kid, isUnread: false }]);
+    expect(titles(slot, "Unread")).toEqual(["boss", "kid"]);
+
+    slot.show(null);
+    expect(titles(slot, "Unread")).toEqual([]);
+  });
+
+  it("opens a collapsed group for it, and closes it again afterwards", () => {
+    const threads = [thread("old"), thread("new", { isUnread: true })];
+    const slot = live(threads);
+    expect(titles(slot, "Recent")).toEqual([]);
+
+    slot.show("old");
+    expect(titles(slot, "Recent")).toEqual(["old"]);
+
+    slot.show("new");
+    expect(titles(slot, "Recent")).toEqual([]);
+  });
+
+  it("still lets me collapse the group holding the open thread", () => {
+    const slot = live([thread("old")], "old");
+
+    fireEvent.click(header(slot, "Recent"));
+    expect(titles(slot, "Recent")).toEqual([]);
+    fireEvent.click(header(slot, "Recent"));
+    expect(titles(slot, "Recent")).toEqual(["old"]);
+  });
+
+  it("shows enough of Recent to include it", () => {
+    const slot = live(
+      Array.from({ length: 30 }, (_, i) =>
+        thread(`r${i}`, { latestAttentionAt: NOW - i }),
+      ),
+      "r27",
+    );
+
+    expect(titles(slot, "Recent")).toHaveLength(28);
+  });
+
+  it("scrolls it into view once its row is there", () => {
+    const scrolled: (string | null)[] = [];
+    Element.prototype.scrollIntoView = function (this: Element) {
+      scrolled.push(this.textContent);
+    };
+    try {
+      const slot = live([thread("old"), thread("older")]);
+      expect(scrolled).toEqual([]);
+
+      slot.show("older");
+
+      expect(scrolled).toHaveLength(1);
+      expect(scrolled[0]).toContain("older");
+    } finally {
+      delete (Element.prototype as Partial<Element>).scrollIntoView;
+    }
+  });
+
+  // The list can render before the server has said what was dismissed.
+  it("finds an already dismissed thread opened from a link", async () => {
+    const server = await startServer();
+    await server.harness.callRpc("dismiss", {
+      threadId: "boom",
+      failedAt: NOW,
+    });
+
+    const slot = render([thread("boom", { status: "error" })], {
+      server,
+      activeThreadId: "boom",
+    });
+
+    await waitFor(() => expect(titles(slot, "Recent")).toEqual(["boom"]));
+  });
+
+  it("still moves to Recent when I dismiss it", async () => {
+    const slot = live([thread("boom", { status: "error" })], "boom");
+
+    fireEvent.click(slot.getByRole("button", { name: "Dismiss boom" }));
+
+    await waitFor(() => expect(titles(slot, "Failed")).toEqual([]));
   });
 });
 
@@ -278,23 +754,21 @@ describe("rows", () => {
 
     const link = slot.getByRole("link", { name: /t1/ });
     expect(link.getAttribute("aria-current")).toBe("page");
-    expect(link.textContent).toContain("Alpha");
+    expect(link.getAttribute("title")).toContain("Alpha");
     expect(link.textContent).toContain("3h");
   });
 
   it("offers bb's thread menu on every row", () => {
     const slot = render([thread("t1", { isUnread: true })]);
 
-    expect(
-      slot.getByRole("button", { name: "Actions for t1" }),
-    ).toBeTruthy();
+    expect(slot.getByRole("button", { name: "Actions for t1" })).toBeTruthy();
   });
 
   it("marks one thread or all unread threads read", async () => {
     const markRead = vi.fn(async () => ({}));
     const slot = render(
       [
-        thread("u1", { isUnread: true, latestAttentionAt: 2 }),
+        thread("u1", { isUnread: true, latestAttentionAt: NOW + 1 }),
         thread("u2", { isUnread: true }),
         thread("failed", { isUnread: true, indicator: "unread-error" }),
       ],
