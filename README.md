@@ -3,29 +3,59 @@
 A compact, attention-first replacement for bb's sidebar thread list. Clicking a
 row opens the thread in bb's normal chat pane.
 
-Each thread appears once, in the first group it matches, newest first:
+Each thread is in the first group it matches, newest first:
 
 1. **Needs you**: a question or approval is waiting.
-2. **Failed**: an unread failure (child threads included), or a queued message that failed to send.
+2. **Failed**: the last turn ended in an error, or a queued message failed to send.
 3. **Unread**: new output, and the thread is not running.
 4. **Working**: running.
-5. **Recent**: read and idle. Collapsed; 20 rows at a time.
+5. **Recent**: everything else; 20 rows at a time.
 
-Hidden and archived threads are left out. Child threads (`↳`) show only in the
-first two groups unless you turn off **Hide child threads unless they need me**.
-That toggle and the project filter are remembered per browser.
+Click a group header to collapse it. The count stays visible. Recent starts
+collapsed.
 
-Hover a row for **Mark read** and bb's own thread menu (archive, delete, pin).
+Hidden and archived threads are left out.
+
+## Failed
+
+Reading a failure does not remove it: it stays in Failed, dimmed. It leaves when
+you **Dismiss** it (⊘, to Recent), archive the thread, or the thread runs again.
+Failures older than 7 days drop to Recent by themselves. Dismissals are kept on
+the bb server, so your devices agree, and a new failure shows up again.
+
+## Child threads
+
+A child gets its own row only in **Needs you** and **Failed**, with
+`in: <parent>` under its title. Otherwise it is rolled into its parent's row:
+
+- `◌3` running, `✓2` finished and unread, `✕1` failed (counted at any depth)
+- `›` shows the rolled-in children underneath
+
+A child whose parent is not in the list (archived, deleted, hidden or filtered
+out) is a normal row.
+
+## Rows
+
+The coloured dot and three letters stand for the project; hover for the full
+name. They are hidden when the list is filtered to one project. Hover a row for
+**Mark read**, **Dismiss** and bb's own thread menu (archive, delete, pin).
+
+The project filter, collapsed groups and expanded parents are remembered per
+browser.
 
 ## Install
+
+```
+bb plugin install git:github.com/aabourkia/bb-plugin-inbox@main
+bb plugin update inbox      # later, to take new commits on main
+```
+
+To run a local checkout instead (the path is read by the bb server):
 
 ```
 npm install
 bb plugin install .
 ```
-
-The path is read by the bb server. If your server is another machine, put the
-checkout there and install that path.
 
 ## Switch lists
 

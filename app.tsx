@@ -5,6 +5,9 @@ import {
   experimental_ThreadActionsMenu as ThreadActionsMenu,
   experimental_useSidebarThreads as useSidebarThreads,
   useBbNavigate,
+  useRealtime,
+  useRealtimeConnectionState,
+  useRpc,
   useSdk,
 } from "@get-bb/plugin-sdk/app";
 import type {
@@ -14,10 +17,12 @@ import type {
 import { useEffect, useState } from "react";
 import type { MouseEvent, ReactNode } from "react";
 import { GROUPS, groupThreads } from "./groups";
-import type { GroupId } from "./groups";
+import type { Dismissals, Entry, GroupId } from "./groups";
+import type { rpcContract } from "./server";
 
 const PROJECT_KEY = "bb-plugin-inbox:project";
-const HIDE_CHILDREN_KEY = "bb-plugin-inbox:hide-children";
+const GROUPS_KEY = "bb-plugin-inbox:groups";
+const EXPANDED_KEY = "bb-plugin-inbox:expanded";
 const RECENT_PAGE = 20;
 const ACTION_CLASS =
   "flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-background hover:text-foreground";
@@ -40,6 +45,56 @@ function useStored(key: string, fallback: string) {
     }
   };
   return [value, store] as const;
+}
+
+/** Group ids and thread ids the user has flipped away from their default. */
+function useFlipped(key: string) {
+  const [stored, store] = useStored(key, "[]");
+  let ids: unknown;
+  try {
+    ids = JSON.parse(stored);
+  } catch {
+    ids = [];
+  }
+  const flipped = new Set<unknown>(Array.isArray(ids) ? ids : []);
+  const flip = (id: string) => {
+    if (!flipped.delete(id)) flipped.add(id);
+    store(JSON.stringify([...flipped]));
+  };
+  return [flipped, flip] as const;
+}
+
+/** Dismissed failures, kept on the server so every device agrees. */
+function useDismissals() {
+  const rpc = useRpc<typeof rpcContract>();
+  const [dismissals, setDismissals] = useState<Dismissals>({});
+  // Merged, not replaced: a load already in flight can be older than a click.
+  // If this fails, failures just stay listed until the next load.
+  const load = () => {
+    rpc.call("dismissals").then((saved) => {
+      setDismissals((current) => {
+        const merged = { ...current };
+        for (const [id, at] of Object.entries(saved))
+          merged[id] = Math.max(at, merged[id] ?? at);
+        return merged;
+      });
+    }, console.error);
+  };
+  useRealtime("dismissals", load);
+  // Signals are not replayed, so load again whenever the connection changes.
+  const connection = useRealtimeConnectionState();
+  useEffect(load, [connection]);
+  const dismiss = ({ id, latestAttentionAt }: PluginSidebarThread) => {
+    setDismissals((current) => ({ ...current, [id]: latestAttentionAt }));
+    rpc
+      .call("dismiss", { threadId: id, failedAt: latestAttentionAt })
+      .catch((error) => {
+        console.error(error);
+        setDismissals(({ [id]: _unsaved, ...rest }) => rest);
+        load();
+      });
+  };
+  return [dismissals, dismiss] as const;
 }
 
 /** The current time, refreshed so ages do not go stale on a quiet list. */
@@ -82,105 +137,203 @@ function Glyph({ group }: { group: GroupId }) {
   );
 }
 
-interface RowProps {
-  thread: PluginSidebarThread;
-  group: GroupId;
-  projectName: string | undefined;
-  now: number;
-  isActive: boolean;
-  isCompact: boolean;
-  onOpen: () => void;
-  onMarkRead: () => void;
+/** A stable colour per project, so rows can be told apart at a glance. */
+function projectColor(projectId: string) {
+  let hash = 0;
+  for (const char of projectId)
+    hash = (Math.imul(hash, 31) + char.charCodeAt(0)) >>> 0;
+  // The golden angle keeps ids that differ by one character far apart.
+  return `hsl(${Math.round((hash * 137.508) % 360)} 60% 55%)`;
 }
 
-function Row({
-  thread,
-  group,
-  projectName,
-  now,
-  isActive,
-  isCompact,
-  onOpen,
-  onMarkRead,
-}: RowProps) {
+function projectTag(name: string) {
+  return name.replace(/[^\p{L}\p{N}]/gu, "").slice(0, 3);
+}
+
+function Count({
+  glyph,
+  count,
+  label,
+}: {
+  glyph: string;
+  count: number;
+  label: string;
+}) {
+  if (count === 0) return null;
+  return (
+    <span
+      title={`${count} child ${count === 1 ? "thread" : "threads"} ${label}`}
+      className="shrink-0 text-[11px] text-muted-foreground"
+    >
+      {glyph}
+      {count}
+    </span>
+  );
+}
+
+/** What every row in the list shares. */
+interface ListView {
+  projectNames: ReadonlyMap<string, string>;
+  showProject: boolean;
+  now: number;
+  activeThreadId: string | null;
+  isCompact: boolean;
+  expanded: ReadonlySet<unknown>;
+  onToggle: (threadId: string) => void;
+  onOpen: (thread: PluginSidebarThread) => void;
+  onMarkRead: (thread: PluginSidebarThread) => void;
+  onDismiss: (thread: PluginSidebarThread) => void;
+}
+
+function Row({ entry, view }: { entry: Entry; view: ListView }) {
+  const { thread, group, parent, children, below } = entry;
+  const isFailed = group === "failed";
+  // Touch screens always show the actions, so the row makes room for them.
+  const actionRoom = !view.isCompact
+    ? ""
+    : isFailed && thread.isUnread
+      ? "pr-20"
+      : "pr-14";
+  const projectName = view.projectNames.get(thread.projectId);
+  const isActive = thread.id === view.activeThreadId;
+  const isExpanded = view.expanded.has(thread.id);
   const [menuOpen, setMenuOpen] = useState(false);
   const open = (event: MouseEvent) => {
     // Modified clicks keep the anchor's own behaviour (new tab or window).
-    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
+      return;
     event.preventDefault();
-    onOpen();
+    view.onOpen(thread);
   };
   return (
-    <li
-      className={`group relative flex h-7 items-center rounded-md hover:bg-sidebar-accent ${isActive ? "bg-sidebar-accent" : ""}`}
-    >
-      <a
-        href={thread.href}
-        onClick={open}
-        aria-current={isActive ? "page" : undefined}
-        className={`flex h-full min-w-0 flex-1 items-center gap-1.5 px-2 ${isCompact ? "pr-14" : ""}`}
+    <li>
+      <div
+        className={`group relative flex min-h-7 items-center rounded-md hover:bg-sidebar-accent ${isActive ? "bg-sidebar-accent" : ""}`}
       >
-        <span className="flex w-3 shrink-0 justify-center text-xs">
-          <Glyph group={group} />
-        </span>
-        <span className="min-w-0 flex-1 truncate text-sm">
-          {thread.parentThreadId !== null && (
-            <span className="mr-1 text-muted-foreground">↳</span>
-          )}
-          <ThreadTitle threadId={thread.id} />
-        </span>
-        <span className="max-w-16 shrink-0 truncate text-[11px] text-muted-foreground">
-          {projectName}
-        </span>
-        <span className="w-6 shrink-0 text-right text-xs text-muted-foreground">
-          {age(thread.latestAttentionAt, now)}
-        </span>
-      </a>
-      <span
-        className={`absolute right-1 flex items-center rounded bg-sidebar-accent ${
-          isCompact || menuOpen
-            ? ""
-            : "pointer-events-none opacity-0 focus-within:pointer-events-auto focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100"
-        }`}
-      >
-        {thread.isUnread && (
+        {children.length > 0 && (
           <button
             type="button"
-            className={ACTION_CLASS}
-            aria-label={`Mark ${thread.displayTitle} read`}
-            title="Mark read"
-            onClick={onMarkRead}
+            aria-expanded={isExpanded}
+            aria-label={`Child threads of ${thread.displayTitle}`}
+            onClick={() => view.onToggle(thread.id)}
+            className="absolute inset-y-0 left-0 w-4 text-muted-foreground hover:text-foreground"
           >
-            ✓
+            <span
+              aria-hidden
+              className={`inline-block ${isExpanded ? "rotate-90" : ""}`}
+            >
+              ›
+            </span>
           </button>
         )}
-        <ThreadActionsMenu
-          thread={{
-            id: thread.id,
-            projectId: thread.projectId,
-            parentThreadId: thread.parentThreadId,
-            parentNotifications: thread.parentNotifications,
-            archivedAt: thread.archivedAt,
-            pinnedAt: thread.pinnedAt,
-            sectionId: thread.sectionId,
-            isUnread: thread.isUnread,
-            status: thread.status,
-            environment: thread.environment?.id
-              ? { id: thread.environment.id, path: thread.environment.path }
-              : null,
-          }}
-          onOpenChange={setMenuOpen}
-          trigger={(props) => (
+        <a
+          href={thread.href}
+          onClick={open}
+          aria-current={isActive ? "page" : undefined}
+          title={
+            projectName
+              ? `${thread.displayTitle} · ${projectName}`
+              : thread.displayTitle
+          }
+          className={`flex min-w-0 flex-1 flex-col justify-center pl-4 pr-2 ${actionRoom} ${isFailed && !thread.isUnread ? "opacity-60" : ""}`}
+        >
+          <span className="flex h-7 items-center gap-1.5">
+            <span className="flex w-3 shrink-0 justify-center text-xs">
+              <Glyph group={group} />
+            </span>
+            <span className="flex min-w-0 flex-1 items-center gap-1.5">
+              <span className="min-w-0 truncate text-sm">
+                <ThreadTitle threadId={thread.id} />
+              </span>
+              <Count glyph="◌" count={below.working} label="running" />
+              <Count glyph="✓" count={below.unread} label="finished, unread" />
+              <Count glyph="✕" count={below.failed} label="failed" />
+            </span>
+            {view.showProject && projectName && (
+              <span className="flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground">
+                <span
+                  aria-hidden
+                  data-project-dot
+                  className="size-1.5 rounded-full"
+                  style={{ backgroundColor: projectColor(thread.projectId) }}
+                />
+                {projectTag(projectName)}
+              </span>
+            )}
+            <span className="w-6 shrink-0 text-right text-xs text-muted-foreground">
+              {age(thread.latestAttentionAt, view.now)}
+            </span>
+          </span>
+          {parent && (
+            <span className="-mt-1 truncate pb-1 pl-[18px] text-[11px] text-muted-foreground">
+              in: {parent.displayTitle}
+            </span>
+          )}
+        </a>
+        <span
+          className={`absolute right-1 flex items-center rounded bg-sidebar-accent ${
+            view.isCompact || menuOpen
+              ? ""
+              : "pointer-events-none opacity-0 focus-within:pointer-events-auto focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100"
+          }`}
+        >
+          {thread.isUnread && (
             <button
-              {...props}
-              className={`${ACTION_CLASS} ${props.className ?? ""}`}
-              aria-label={`Actions for ${thread.displayTitle}`}
+              type="button"
+              className={ACTION_CLASS}
+              aria-label={`Mark ${thread.displayTitle} read`}
+              title="Mark read"
+              onClick={() => view.onMarkRead(thread)}
             >
-              ⋯
+              ✓
             </button>
           )}
-        />
-      </span>
+          {isFailed && (
+            <button
+              type="button"
+              className={ACTION_CLASS}
+              aria-label={`Dismiss ${thread.displayTitle}`}
+              title="Dismiss"
+              onClick={() => view.onDismiss(thread)}
+            >
+              ⊘
+            </button>
+          )}
+          <ThreadActionsMenu
+            thread={{
+              id: thread.id,
+              projectId: thread.projectId,
+              parentThreadId: thread.parentThreadId,
+              parentNotifications: thread.parentNotifications,
+              archivedAt: thread.archivedAt,
+              pinnedAt: thread.pinnedAt,
+              sectionId: thread.sectionId,
+              isUnread: thread.isUnread,
+              status: thread.status,
+              environment: thread.environment?.id
+                ? { id: thread.environment.id, path: thread.environment.path }
+                : null,
+            }}
+            onOpenChange={setMenuOpen}
+            trigger={(props) => (
+              <button
+                {...props}
+                className={`${ACTION_CLASS} ${props.className ?? ""}`}
+                aria-label={`Actions for ${thread.displayTitle}`}
+              >
+                ⋯
+              </button>
+            )}
+          />
+        </span>
+      </div>
+      {isExpanded && children.length > 0 && (
+        <ul className="pl-4">
+          {children.map((child) => (
+            <Row key={child.thread.id} entry={child} view={view} />
+          ))}
+        </ul>
+      )}
     </li>
   );
 }
@@ -198,9 +351,10 @@ function InboxList({
   const navigate = useBbNavigate();
   const sdk = useSdk();
   const now = useNow();
+  const [dismissals, dismiss] = useDismissals();
   const [storedProject, setProject] = useStored(PROJECT_KEY, "");
-  const [storedHide, setHide] = useStored(HIDE_CHILDREN_KEY, "true");
-  const [recentOpen, setRecentOpen] = useState(false);
+  const [flippedGroups, flipGroup] = useFlipped(GROUPS_KEY);
+  const [expanded, flipExpanded] = useFlipped(EXPANDED_KEY);
   const [recentLimit, setRecentLimit] = useState(RECENT_PAGE);
 
   if (status === "loading") return <Note>Loading threads…</Note>;
@@ -209,8 +363,7 @@ function InboxList({
   const projectNames = new Map(projects.map((p) => [p.id, p.name]));
   // A deleted project must not leave the list silently filtered to nothing.
   const projectId = projectNames.has(storedProject) ? storedProject : null;
-  const hideChildren = storedHide !== "false";
-  const groups = groupThreads(threads, { projectId, hideChildren });
+  const groups = groupThreads(threads, { projectId, now, dismissals });
   const quiet = GROUPS.every(
     ({ id }) => id === "recent" || groups[id].length === 0,
   );
@@ -218,10 +371,25 @@ function InboxList({
     // The row stays unread if this fails, so the user can simply retry.
     sdk.threads.markRead({ threadId: thread.id }).catch(console.error);
   };
+  const view: ListView = {
+    projectNames,
+    showProject: projectId === null,
+    now,
+    activeThreadId,
+    isCompact: isCompactViewport,
+    expanded,
+    onToggle: flipExpanded,
+    onOpen: (thread) => {
+      navigate.toThread(thread.id);
+      onNavigate();
+    },
+    onMarkRead: markRead,
+    onDismiss: dismiss,
+  };
 
   return (
     <div className="flex flex-col gap-2 px-2 pb-2">
-      <div className="flex flex-col gap-1 px-1 text-xs text-muted-foreground">
+      <div className="px-1 text-xs">
         <select
           aria-label="Project"
           value={projectId ?? ""}
@@ -235,45 +403,33 @@ function InboxList({
             </option>
           ))}
         </select>
-        <label className="flex items-center gap-1.5">
-          <input
-            type="checkbox"
-            checked={hideChildren}
-            onChange={(event) => setHide(String(event.target.checked))}
-          />
-          Hide child threads unless they need me
-        </label>
       </div>
       {quiet && <Note>Nothing needs you</Note>}
       {GROUPS.map(({ id, label }) => {
         const all = groups[id];
         if (all.length === 0) return null;
         const isRecent = id === "recent";
-        const rows = !isRecent
-          ? all
-          : recentOpen
-            ? all.slice(0, recentLimit)
-            : [];
-        const heading = `${label} ${all.length}`;
+        // Recent starts closed and the rest open.
+        const isOpen = flippedGroups.has(id) === isRecent;
+        const rows = !isOpen ? [] : isRecent ? all.slice(0, recentLimit) : all;
         return (
           <section key={id} aria-label={label}>
             <div className="flex h-6 items-center justify-between px-2 text-xs font-medium text-muted-foreground">
-              {isRecent ? (
-                <button
-                  type="button"
-                  aria-expanded={recentOpen}
-                  onClick={() => setRecentOpen(!recentOpen)}
-                  className="hover:text-foreground"
-                >
-                  {heading} {recentOpen ? "▾" : "▸"}
-                </button>
-              ) : (
-                <span>{heading}</span>
-              )}
+              <button
+                type="button"
+                aria-expanded={isOpen}
+                onClick={() => flipGroup(id)}
+                className="flex flex-1 items-center gap-1.5 text-left hover:text-foreground"
+              >
+                <span aria-hidden className="w-3 text-center">
+                  {isOpen ? "▾" : "▸"}
+                </span>
+                {label} {all.length}
+              </button>
               {id === "unread" && (
                 <button
                   type="button"
-                  onClick={() => all.forEach(markRead)}
+                  onClick={() => all.forEach(({ thread }) => markRead(thread))}
                   className="font-normal hover:text-foreground"
                 >
                   Mark all read
@@ -281,24 +437,11 @@ function InboxList({
               )}
             </div>
             <ul>
-              {rows.map((thread) => (
-                <Row
-                  key={thread.id}
-                  thread={thread}
-                  group={id}
-                  projectName={projectNames.get(thread.projectId)}
-                  now={now}
-                  isActive={thread.id === activeThreadId}
-                  isCompact={isCompactViewport}
-                  onOpen={() => {
-                    navigate.toThread(thread.id);
-                    onNavigate();
-                  }}
-                  onMarkRead={() => markRead(thread)}
-                />
+              {rows.map((entry) => (
+                <Row key={entry.thread.id} entry={entry} view={view} />
               ))}
             </ul>
-            {isRecent && recentOpen && all.length > recentLimit && (
+            {isRecent && isOpen && all.length > recentLimit && (
               <button
                 type="button"
                 onClick={() => setRecentLimit(recentLimit + RECENT_PAGE)}
