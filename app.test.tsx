@@ -132,6 +132,26 @@ describe("grouping", () => {
     expect(titles(slot, "Recent")).toEqual(["old"]);
   });
 
+  // bb reports "unread-error" for root threads only: a failed child says "none".
+  it("counts an unread errored child as failed, and a read one as recent", () => {
+    const child = { parentThreadId: "x", status: "error" } as const;
+    const slot = render([
+      thread("kid-new", { ...child, isUnread: true }),
+      thread("kid-seen", child),
+    ]);
+
+    expect(titles(slot, "Failed")).toEqual(["kid-new"]);
+    expect(slot.queryByText("kid-seen")).toBeNull();
+  });
+
+  it("does not call an idle thread working while its host is away", () => {
+    const slot = render([
+      thread("away", { runtimeStatus: "waiting-for-host", isUnread: true }),
+    ]);
+
+    expect(titles(slot, "Unread")).toEqual(["away"]);
+  });
+
   it("sorts newest first by latestAttentionAt, then updatedAt", () => {
     const slot = render([
       thread("older", { isUnread: true, latestAttentionAt: 10, updatedAt: 99 }),

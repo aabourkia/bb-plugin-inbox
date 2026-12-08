@@ -129,7 +129,7 @@ function Row({
           )}
           <ThreadTitle threadId={thread.id} />
         </span>
-        <span className="max-w-20 shrink-0 truncate text-xs text-muted-foreground">
+        <span className="max-w-16 shrink-0 truncate text-[11px] text-muted-foreground">
           {projectName}
         </span>
         <span className="w-6 shrink-0 text-right text-xs text-muted-foreground">

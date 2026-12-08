@@ -19,7 +19,6 @@ const BUSY_STATUSES: readonly string[] = [
   "active",
   "stopping",
   "provisioning",
-  "waiting-for-host",
 ];
 
 function isRunning({ status, runtimeStatus, activity }: PluginSidebarThread) {
@@ -32,9 +31,11 @@ function isRunning({ status, runtimeStatus, activity }: PluginSidebarThread) {
 
 function groupOf(thread: PluginSidebarThread): GroupId {
   if (thread.hasPendingInteraction) return "needs";
+  // bb sets "unread-error" on root threads only, so check the status too.
   if (
     FAILED_INDICATORS.includes(thread.indicator) ||
-    thread.queuedWork === "failed"
+    thread.queuedWork === "failed" ||
+    (thread.status === "error" && thread.isUnread)
   )
     return "failed";
   if (isRunning(thread)) return "working";
