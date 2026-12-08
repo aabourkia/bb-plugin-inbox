@@ -495,7 +495,7 @@ function SearchBox({
           onChange("");
         }}
         // Under 16px, phones zoom the page when the field is focused.
-        className={`h-7 w-full rounded-md border border-border bg-background pl-2 pr-7 text-foreground ${isCompact ? "text-base" : "text-xs"}`}
+        className={`h-7 w-full rounded-md border border-border bg-background pl-2 pr-7 text-foreground ${isCompact ? "text-[16px]" : "text-xs"}`}
       />
       {value && (
         <button
