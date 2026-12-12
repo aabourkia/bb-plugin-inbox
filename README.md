@@ -67,6 +67,18 @@ name. Up to 8 projects get 8 different colours. They are hidden when the list is
 The project filter, collapsed groups and expanded parents are remembered per
 browser.
 
+## Keyboard
+
+- **r**: toggle read/unread. Works anywhere except a text field (so not while
+  typing a message): on the focused row, else on the open thread.
+
+With focus in the list (Tab into it, or ↓ from the search box):
+
+- **j** / **↓**, **k** / **↑**: next and previous row
+- **Enter**: open the row
+- **d**: dismiss the focused row if it is in Failed
+- **/**: focus the search box (↓ goes back to the rows)
+
 ## Install
 
 ```

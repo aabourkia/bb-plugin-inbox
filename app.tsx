@@ -15,7 +15,12 @@ import type {
   PluginThreadListProps,
 } from "@get-bb/plugin-sdk/app";
 import { useEffect, useRef, useState } from "react";
-import type { MouseEvent, ReactNode } from "react";
+import type {
+  KeyboardEvent as ReactKeyEvent,
+  MouseEvent,
+  ReactNode,
+  RefObject,
+} from "react";
 import { GROUPS, groupThreads, pathTo, searchGroups } from "./groups";
 import type { Dismissals, Entry, GroupId, Place } from "./groups";
 import { useMessageSearch } from "./search";
@@ -363,6 +368,7 @@ function Row({ entry, view }: { entry: Entry; view: ListView }) {
         )}
         <a
           href={thread.href}
+          data-thread-row={thread.id}
           onClick={open}
           aria-current={isActive ? "page" : undefined}
           title={
@@ -467,16 +473,36 @@ function Note({ children }: { children: ReactNode }) {
   return <p className="px-2 py-1 text-xs text-muted-foreground">{children}</p>;
 }
 
+const ROW_SELECTOR = "a[data-thread-row]";
+
+/** Moves focus to the row `step` away from `from`, or to row `step` if `from` is not a row. */
+function focusRow(from: Element, step: number, relative = false) {
+  const list = from.closest("[data-inbox]");
+  const rows = [...(list?.querySelectorAll<HTMLElement>(ROW_SELECTOR) ?? [])];
+  const at = rows.indexOf(from as HTMLElement);
+  const next = relative && at >= 0 ? at + step : step;
+  rows[Math.max(0, Math.min(rows.length - 1, next))]?.focus();
+}
+
+function isTyping(target: EventTarget | null) {
+  const el = target as HTMLElement | null;
+  return (
+    !!el &&
+    (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName))
+  );
+}
+
 function SearchBox({
   value,
   onChange,
   isCompact,
+  inputRef,
 }: {
   value: string;
   onChange: (value: string) => void;
   isCompact: boolean;
+  inputRef: RefObject<HTMLInputElement | null>;
 }) {
-  const inputRef = useRef<HTMLInputElement>(null);
   return (
     <div className="relative">
       <input
@@ -488,6 +514,12 @@ function SearchBox({
         value={value}
         onChange={(event) => onChange(event.target.value)}
         onKeyDown={(event) => {
+          if (event.key === "ArrowDown") {
+            // Down from the box goes to the first row.
+            event.preventDefault();
+            focusRow(event.currentTarget, 0);
+            return;
+          }
           if (event.key !== "Escape" || !value) return;
           // This Escape clears the search and does nothing else.
           event.preventDefault();
@@ -577,6 +609,7 @@ function InboxList({
   const [expanded, flipExpanded] = useFlipped(EXPANDED_KEY);
   const [recentLimit, setRecentLimit] = useState(RECENT_PAGE);
   const [typed, setTyped] = useState("");
+  const searchRef = useRef<HTMLInputElement>(null);
   const query = typed.trim();
   const isSearching = query !== "";
   const projectNames = new Map(projects.map((p) => [p.id, p.name]));
@@ -605,6 +638,66 @@ function InboxList({
     isSearching &&
     titleMatches.size === 0 &&
     (!search || (search.status === "ready" && search.matches.length === 0));
+
+  const toggleUnread = (threadId: string) => {
+    const thread = threads.find((one) => one.id === threadId);
+    if (!thread) return;
+    const change = thread.isUnread
+      ? sdk.threads.markRead
+      : sdk.threads.markUnread;
+    change({ threadId }).catch(console.error);
+  };
+  // `r` works anywhere but a text field: on the focused row, else the open thread.
+  const toggleOpen = useRef<(target: EventTarget | null) => void>(() => {});
+  toggleOpen.current = (target) => {
+    const row = (target as HTMLElement | null)?.closest?.<HTMLElement>(
+      ROW_SELECTOR,
+    );
+    const id = row?.dataset.threadRow ?? activeThreadId;
+    if (id) toggleUnread(id);
+  };
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (
+        event.key !== "r" ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        isTyping(event.target)
+      )
+        return;
+      event.preventDefault();
+      toggleOpen.current(event.target);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, []);
+  const onListKeyDown = (event: ReactKeyEvent<HTMLDivElement>) => {
+    if (
+      isTyping(event.target) ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.altKey
+    )
+      return;
+    const row = (event.target as HTMLElement).closest<HTMLElement>(
+      ROW_SELECTOR,
+    );
+    const threadId = row?.dataset.threadRow;
+    if (event.key === "/") {
+      event.preventDefault();
+      searchRef.current?.focus();
+    } else if (event.key === "j" || event.key === "ArrowDown") {
+      event.preventDefault();
+      focusRow(event.target as Element, 1, true);
+    } else if (event.key === "k" || event.key === "ArrowUp") {
+      event.preventDefault();
+      focusRow(event.target as Element, -1, true);
+    } else if (threadId && event.key === "d") {
+      const thread = threads.find((one) => one.id === threadId);
+      if (thread && row?.closest('[aria-label="Failed"]')) dismiss(thread);
+    }
+  };
 
   if (status === "loading") return <Note>Loading threads…</Note>;
   if (status === "error") return <Note>Could not load threads.</Note>;
@@ -656,7 +749,11 @@ function InboxList({
   };
 
   return (
-    <div className="flex flex-col gap-2 px-2 pb-2">
+    <div
+      data-inbox
+      onKeyDown={onListKeyDown}
+      className="flex flex-col gap-2 px-2 pb-2"
+    >
       <div className="flex flex-col gap-1 px-1 text-xs">
         <select
           aria-label="Project"
@@ -675,6 +772,7 @@ function InboxList({
           value={typed}
           onChange={setTyped}
           isCompact={isCompactViewport}
+          inputRef={searchRef}
         />
       </div>
       {quiet && !isSearching && <Note>Nothing needs you</Note>}
