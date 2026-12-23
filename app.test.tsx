@@ -270,6 +270,105 @@ describe("grouping", () => {
   });
 });
 
+describe("pinned", () => {
+  const pinned = (id: string, over: Partial<PluginSidebarThread> = {}) =>
+    thread(id, { isPinned: true, pinnedAt: 100, ...over });
+
+  it("lists pinned threads first, whatever state they are in", () => {
+    const slot = render([
+      thread("fresh", { isUnread: true }),
+      pinned("old-pin"),
+      pinned("busy-pin", { status: "active" }),
+      pinned("ask-pin", { hasPendingInteraction: true }),
+    ]);
+
+    expect(
+      slot.getAllByRole("region").map((r) => r.getAttribute("aria-label")),
+    ).toEqual(["Pinned", "Unread"]);
+    expect(titles(slot, "Pinned").sort()).toEqual([
+      "ask-pin",
+      "busy-pin",
+      "old-pin",
+    ]);
+    expect(titles(slot, "Needs you")).toEqual([]);
+    expect(titles(slot, "Unread")).toEqual(["fresh"]);
+  });
+
+  it("orders pins by the user's order, then the latest pin first", () => {
+    const slot = render([
+      pinned("early", { pinnedAt: 1 }),
+      pinned("late", { pinnedAt: 3 }),
+      pinned("second", { pinnedAt: 2, pinSortKey: "b" }),
+      pinned("first", { pinnedAt: 9, pinSortKey: "a" }),
+    ]);
+
+    expect(titles(slot, "Pinned")).toEqual([
+      "first",
+      "second",
+      "late",
+      "early",
+    ]);
+  });
+
+  it("shows the state of a pinned thread on its row", () => {
+    const slot = render([
+      pinned("boom", { indicator: "unread-error", isUnread: true }),
+    ]);
+
+    slot.getByRole("button", { name: "Dismiss boom" });
+    slot.getByRole("button", { name: "Mark boom read" });
+  });
+
+  it("dismisses a pinned failure with d, and keeps it pinned", () => {
+    const dismiss = vi.fn(() => null);
+    const slot = renderSlot(
+      app.threadLists[0]!,
+      {
+        activeThreadId: null,
+        activeProjectId: null,
+        isCompactViewport: false,
+        onNavigate: () => {},
+        searchQuery: "",
+      },
+      {
+        sidebarThreads: {
+          threads: [pinned("boom", { indicator: "unread-error" })],
+          projects,
+        },
+        rpc: { dismissals: () => ({}), dismiss },
+        sdk: { threads: { markRead: (async () => ({})) as never } },
+      },
+    );
+
+    fireEvent.keyDown(slot.container.querySelector("a[data-thread-row=boom]")!, {
+      key: "d",
+    });
+    expect(dismiss).toHaveBeenCalledOnce();
+    expect(titles(slot, "Pinned")).toEqual(["boom"]);
+  });
+
+  it("says nothing needs you only when no pinned thread does", () => {
+    const quiet = render([pinned("calm"), pinned("busy", { status: "active" })]);
+    quiet.getByText("Nothing needs you");
+    cleanup();
+
+    const loud = render([pinned("ask", { hasPendingInteraction: true })]);
+    expect(loud.queryByText("Nothing needs you")).toBeNull();
+  });
+
+  it("gives a pinned child its own row, and leaves other children rolled up", () => {
+    const slot = render([
+      thread("parent"),
+      pinned("kept", { parentThreadId: "parent" }),
+      thread("plain", { parentThreadId: "parent" }),
+    ]);
+
+    expect(titles(slot, "Pinned")).toEqual(["kept"]);
+    slot.getByText("in: parent");
+    expect(titles(slot, "Recent")).toEqual([]);
+  });
+});
+
 describe("filters", () => {
   it("filters by project and remembers the choice", () => {
     const threads = [
@@ -625,6 +724,18 @@ describe("search", () => {
     // Recent is collapsed by default, but a match must not hide there.
     expect(titles(slot, "Recent")).toEqual(["old login"]);
     expect(slot.queryByText("Nothing needs you")).toBeNull();
+  });
+
+  it("finds a pinned thread in Pinned, not in its state's group", () => {
+    const slot = render([
+      thread("alpha", { isPinned: true, pinnedAt: 1, isUnread: true }),
+      thread("beta", { isUnread: true }),
+    ]);
+
+    type(slot, "alp");
+
+    expect(titles(slot, "Pinned")).toEqual(["alpha"]);
+    expect(slot.queryByRole("region", { name: "Unread" })).toBeNull();
   });
 
   it("lists a matching child that was rolled into its parent", () => {
@@ -1005,6 +1116,21 @@ describe("the open thread", () => {
     expect(titles(slot, "Unread")).toEqual(["a", "c"]);
     fireEvent.click(header(slot, "Recent"));
     expect(titles(slot, "Recent")).toEqual(["b"]);
+  });
+
+  it("keeps an open pin in Pinned, until it is unpinned", () => {
+    const pin = thread("pin", { isPinned: true, pinnedAt: 1, isUnread: true });
+    const slot = live([pin, unread("a", 1)]);
+    slot.show("pin");
+
+    slot.show("pin", [{ ...pin, isUnread: false }, unread("a", 1)]);
+    expect(titles(slot, "Pinned")).toEqual(["pin"]);
+
+    slot.show("pin", [
+      { ...pin, isPinned: false, pinnedAt: null, isUnread: false },
+      unread("a", 1),
+    ]);
+    expect(titles(slot, "Pinned")).toEqual([]);
   });
 
   it("keeps an open child on its own row after it stops needing me", () => {

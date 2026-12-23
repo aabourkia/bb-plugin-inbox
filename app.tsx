@@ -22,7 +22,7 @@ import type {
   RefObject,
 } from "react";
 import { GROUPS, groupThreads, pathTo, searchGroups } from "./groups";
-import type { Dismissals, Entry, GroupId, Place } from "./groups";
+import type { Dismissals, Entry, GroupId, Place, StateId } from "./groups";
 import { useMessageSearch } from "./search";
 import type { MessageMatch } from "./search";
 import type { rpcContract } from "./server";
@@ -181,7 +181,7 @@ function age(from: number, now: number) {
   return `${Math.floor(minutes / (60 * 24 * 7))}w`;
 }
 
-function Glyph({ group }: { group: GroupId }) {
+function Glyph({ group }: { group: StateId }) {
   if (group === "working")
     return (
       <span
@@ -369,6 +369,7 @@ function Row({ entry, view }: { entry: Entry; view: ListView }) {
         <a
           href={thread.href}
           data-thread-row={thread.id}
+          data-failed={isFailed || undefined}
           onClick={open}
           aria-current={isActive ? "page" : undefined}
           title={
@@ -695,15 +696,18 @@ function InboxList({
       focusRow(event.target as Element, -1, true);
     } else if (threadId && event.key === "d") {
       const thread = threads.find((one) => one.id === threadId);
-      if (thread && row?.closest('[aria-label="Failed"]')) dismiss(thread);
+      if (thread && row?.dataset.failed) dismiss(thread);
     }
   };
 
   if (status === "loading") return <Note>Loading threads…</Note>;
   if (status === "error") return <Note>Could not load threads.</Note>;
 
-  const quiet = GROUPS.every(
-    ({ id }) => id === "recent" || groups[id].length === 0,
+  // Pinned threads are listed apart, so look at what state each is in.
+  const quiet = GROUPS.every(({ id }) =>
+    groups[id].every(
+      (entry) => entry.group === "recent" || entry.group === "working",
+    ),
   );
   const markRead = (thread: PluginSidebarThread) => {
     // The row stays unread if this fails, so the user can simply retry.

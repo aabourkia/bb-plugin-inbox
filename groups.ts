@@ -1,7 +1,11 @@
 import type { PluginSidebarThread } from "@get-bb/plugin-sdk/app";
 
-/** In priority order: a thread goes in the first one it matches. */
+/**
+ * In priority order: a thread goes in the first one it matches. Pinned comes
+ * first and takes every pinned thread, whatever state it is in.
+ */
 export const GROUPS = [
+  { id: "pinned", label: "Pinned" },
   { id: "needs", label: "Needs you" },
   { id: "failed", label: "Failed" },
   { id: "unread", label: "Unread" },
@@ -10,6 +14,17 @@ export const GROUPS = [
 ] as const;
 
 export type GroupId = (typeof GROUPS)[number]["id"];
+/** What a thread is doing, as opposed to where it is listed. */
+export type StateId = Exclude<GroupId, "pinned">;
+
+const emptyGroups = (): Record<GroupId, Entry[]> => ({
+  pinned: [],
+  needs: [],
+  failed: [],
+  unread: [],
+  working: [],
+  recent: [],
+});
 
 /** threadId → the time of the failure the user dismissed. */
 export type Dismissals = Readonly<Record<string, number>>;
@@ -71,7 +86,7 @@ function groupOf(
   now: number,
   dismissals: Dismissals,
   isWaitingOnChildren = false,
-): GroupId {
+): StateId {
   if (thread.hasPendingInteraction) return "needs";
   const failure = failureOf(thread, now, dismissals);
   if (failure === "open") return "failed";
@@ -107,22 +122,38 @@ export interface Place {
 export interface Entry {
   thread: PluginSidebarThread;
   /** The group its state puts it in now, counting what runs below it. */
-  group: GroupId;
+  group: StateId;
   /** The same by its own state alone, which is what parents count. */
-  own: GroupId;
-  /** The group and sort times it is listed by: its state, unless held. */
+  own: StateId;
+  /**
+   * The group and sort times it is listed by: Pinned if pinned, else its
+   * state, unless held.
+   */
   place: Place;
   /** Set on a child listed on its own, to say where it belongs. */
   parent: PluginSidebarThread | null;
   /** Children rolled into this row. */
   children: Entry[];
   /** How many threads below this one, at any depth, are in each group. */
-  below: Record<GroupId, number>;
+  below: Record<StateId, number>;
 }
 
 const newestFirst = (a: Entry, b: Entry) =>
   b.place.latestAttentionAt - a.place.latestAttentionAt ||
   b.place.updatedAt - a.place.updatedAt;
+
+/** The user's own order among pins, then the latest pin first, as bb does. */
+const pinOrder = (a: Entry, b: Entry) => {
+  const [x, y] = [a.thread, b.thread];
+  if (x.pinSortKey !== y.pinSortKey) {
+    if (x.pinSortKey === null) return 1;
+    if (y.pinSortKey === null) return -1;
+    return x.pinSortKey < y.pinSortKey ? -1 : 1;
+  }
+  return (y.pinnedAt ?? 0) - (x.pinnedAt ?? 0) || newestFirst(a, b);
+};
+
+const sortGroup = (id: GroupId) => (id === "pinned" ? pinOrder : newestFirst);
 
 /**
  * The top-level rows of each group. A child whose parent is listed is rolled
@@ -139,13 +170,7 @@ export function groupThreads(
   },
 ) {
   const { projectId, now, dismissals, held } = options;
-  const groups: Record<GroupId, Entry[]> = {
-    needs: [],
-    failed: [],
-    unread: [],
-    working: [],
-    recent: [],
-  };
+  const groups = emptyGroups();
   const visible = threads.filter(
     (thread) => !thread.isHidden && !thread.isArchived,
   );
@@ -153,17 +178,23 @@ export function groupThreads(
   const waiting = withRunningChildren(visible);
   const toEntry = (thread: PluginSidebarThread): Entry => {
     const group = groupOf(thread, now, dismissals, waiting.has(thread.id));
-    // Dismissing is asking for the thread to move, so it ends the hold.
-    const hold = isDismissed(thread, dismissals)
-      ? undefined
-      : held.get(thread.id);
+    const isPinned = thread.isPinned;
+    const heldPlace = held.get(thread.id);
+    // Dismissing is asking for the thread to move, so it ends the hold. So
+    // does pinning or unpinning it.
+    const hold =
+      isDismissed(thread, dismissals) ||
+      (heldPlace?.group === "pinned") !== isPinned
+        ? undefined
+        : heldPlace;
     return {
       thread,
       group,
       own: groupOf(thread, now, dismissals),
       place: hold ?? {
-        group,
-        ownRow: group === "needs" || group === "failed",
+        group: isPinned ? "pinned" : group,
+        // A pinned thread is listed on its own, wherever its parent is.
+        ownRow: isPinned || group === "needs" || group === "failed",
         latestAttentionAt: thread.latestAttentionAt,
         updatedAt: thread.updatedAt,
       },
@@ -196,6 +227,7 @@ export function groupThreads(
       above = entries.get(above.thread.parentThreadId ?? "");
     }
   }
+  groups.pinned.sort(pinOrder);
   return groups;
 }
 
@@ -218,13 +250,7 @@ export function pathTo(
  */
 export function searchGroups(groups: Record<GroupId, Entry[]>, query: string) {
   const needle = query.toLowerCase();
-  const found: Record<GroupId, Entry[]> = {
-    needs: [],
-    failed: [],
-    unread: [],
-    working: [],
-    recent: [],
-  };
+  const found = emptyGroups();
   const visit = (entry: Entry, parent: PluginSidebarThread | null) => {
     if (entry.thread.displayTitle.toLowerCase().includes(needle))
       found[entry.place.group].push({ ...entry, parent, children: [] });
@@ -232,6 +258,7 @@ export function searchGroups(groups: Record<GroupId, Entry[]>, query: string) {
   };
   for (const entries of Object.values(groups))
     for (const entry of entries) visit(entry, entry.parent);
-  for (const entries of Object.values(found)) entries.sort(newestFirst);
+  for (const [id, entries] of Object.entries(found))
+    entries.sort(sortGroup(id as GroupId));
   return found;
 }

@@ -3,6 +3,7 @@ rows grouped by what they want from you.
 
 ## What you get
 
+- A Pinned group on top for the threads you keep close.
 - Collapsible groups for threads that need an answer, failed, are unread, are
   working, or are done with.
 - Child threads rolled into their parent until they need you or fail.

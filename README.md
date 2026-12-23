@@ -5,11 +5,17 @@ row opens the thread in bb's normal chat pane.
 
 Each thread is in the first group it matches, newest first:
 
-1. **Needs you**: a question or approval is waiting.
-2. **Failed**: the last turn ended in an error, or a queued message failed to send.
-3. **Unread**: new output, and the thread is not running.
-4. **Working**: running, or read with a running thread below it.
-5. **Recent**: everything else; 20 rows at a time.
+1. **Pinned**: pinned in bb, in the order you gave them (then latest pin first).
+2. **Needs you**: a question or approval is waiting.
+3. **Failed**: the last turn ended in an error, or a queued message failed to send.
+4. **Unread**: new output, and the thread is not running.
+5. **Working**: running, or read with a running thread below it.
+6. **Recent**: everything else; 20 rows at a time.
+
+A pinned thread is listed only in Pinned, whatever state it is in. Its row
+still shows that state (`?` asking, `✕` failed, `•` unread, spinner running),
+and Mark read and Dismiss work there. "Nothing needs you" is shown only if no
+pinned thread needs you either. Pin and unpin from the row's ⋯ menu.
 
 Click a group header to collapse it. The count stays visible. Recent starts
 collapsed.
@@ -49,7 +55,8 @@ the bb server, so your devices agree, and a new failure shows up again.
 
 ## Child threads
 
-A child gets its own row only in **Needs you** and **Failed**, with
+A child gets its own row only in **Pinned** (if it is pinned), **Needs you** and
+**Failed**, with
 `in: <parent>` under its title. Otherwise it is rolled into its parent's row:
 
 - `◌3` running, `✓2` finished and unread, `✕1` failed (counted at any depth)
@@ -76,7 +83,7 @@ With focus in the list (Tab into it, or ↓ from the search box):
 
 - **j** / **↓**, **k** / **↑**: next and previous row
 - **Enter**: open the row
-- **d**: dismiss the focused row if it is in Failed
+- **d**: dismiss the focused row if it has failed (in Failed or Pinned)
 - **/**: focus the search box (↓ goes back to the rows)
 
 ## Install
